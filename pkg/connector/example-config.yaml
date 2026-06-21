@@ -54,21 +54,35 @@ delete_portal_on_channel_delete: false
 # Only applies when no other Matrix users on this bridge instance are in the guild.
 delete_guild_on_leave: true
 
-# Sync the m.direct account data event when double puppeting is enabled?
-# Not atomic and therefore prone to race conditions.
-sync_direct_chat_list: false
-
 # Cache mxc:// URIs copied from Discord to avoid re-uploading.
 # Can be `never`, `unencrypted` (only non-E2EE media), or `always`.
 cache_media: unencrypted
 
-# Set explicit name/avatar on private chat portal rooms?
-# true  → always set name+avatar on all DM rooms
-# false → never set name+avatar
-private_chat_portal_meta: false
+# Number of private channel (DM) portals to create on bridge startup.
+# Other portals will be created when the first message is received.
+startup_private_channel_create_limit: 5
 
-# Whether to federate created rooms.
-federate_rooms: true
+# Should the bridge automatically join the user to threads on Discord when
+# the thread is opened on Matrix? Requires MSC3771 thread read receipts
+# (Matrix v1.4). Set to false to disable.
+autojoin_thread_on_open: true
+
+# Should inline fields in Discord embeds be bridged as HTML tables to Matrix?
+# Tables are not supported in all clients, but are the closest approximation
+# of Discord's inline field layout. The legacy bridge defaulted to true.
+embed_fields_as_tables: true
+
+# Should guild channels be muted when the portal is first created?
+# Only meaningful for single-user instances; does not mute for all users
+# when multiple Matrix users share the same Discord guild.
+mute_channels_on_create: false
+
+# Note: sync_direct_chat_list and federate_rooms are framework-owned settings
+# under matrix.sync_direct_chat_list / matrix.federate_rooms in the bridge
+# config. Set them there rather than here.
+
+# Note: private_chat_portal_meta is a framework-owned setting under
+# bridge.private_chat_portal_meta. Set it there rather than here.
 
 # Number of Matrix events to buffer per portal before dropping.
 portal_message_buffer: 128

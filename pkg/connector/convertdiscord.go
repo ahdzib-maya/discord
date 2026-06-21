@@ -769,7 +769,12 @@ func (dc *DiscordClient) convertTextMessage(ctx context.Context, intent bridgev2
 	// Slash-command interaction notice (FR-32).
 	if msg.Interaction != nil && msg.Interaction.User != nil {
 		userMXID := dc.ghostMXID(msg.Interaction.User.ID)
+		// Prefer the ghost's formatted displayname (honors displayname_template,
+		// shows GlobalName when set) over the raw Username, mirroring legacy behavior.
 		name := msg.Interaction.User.Username
+		if ghost, gerr := dc.br.GetGhostByID(ctx, discordid.MakeUserID(msg.Interaction.User.ID)); gerr == nil && ghost != nil && ghost.Name != "" {
+			name = ghost.Name
+		}
 		htmlParts = append(htmlParts, fmt.Sprintf(msgInteractionTemplateHTML, userMXID, name, msg.Interaction.Name))
 	}
 
@@ -919,10 +924,7 @@ func (dc *DiscordClient) convertRichEmbed(ctx context.Context, intent bridgev2.M
 	if embed.Description != "" {
 		htmlParts = append(htmlParts, fmt.Sprintf(embedHTMLDescription, rctx.renderMarkdown(embed.Description, true)))
 	}
-	// TODO(task 2.2 config): DiscordConfig has no embed_fields_as_tables key yet;
-	// default to the legacy default (linear fields). Wire this to the config when
-	// the field is added.
-	const embedFieldsAsTables = false
+	embedFieldsAsTables := dc.connector.Config.EmbedFieldsAsTables
 	for i := 0; i < len(embed.Fields); i++ {
 		item := embed.Fields[i]
 		if embedFieldsAsTables {
@@ -1117,9 +1119,22 @@ func (dc *DiscordClient) applyWebhookProfile(ctx context.Context, intent bridgev
 		profile.AvatarURL = &avatarURL
 	}
 
+	// Informational metadata for downstream consumers (mirrors legacy addWebhookMeta).
+	webhookMeta := map[string]any{
+		"id":         msg.Author.ID,
+		"name":       msg.Author.Username,
+		"avatar_id":  msg.Author.Avatar,
+		"avatar_url": msg.Author.AvatarURL(""),
+		"avatar_mxc": string(avatarURL),
+	}
+
 	prefix := msg.ApplicationID == "" && dc.connector.Config.PrefixWebhookMessages
 	for _, part := range parts {
 		setPerMessageProfile(part, profile)
+		if part.Extra == nil {
+			part.Extra = make(map[string]any)
+		}
+		part.Extra["fi.mau.discord.webhook_metadata"] = webhookMeta
 		if prefix && shouldPrefixWebhook(part.Content) {
 			part.Content.AddPerMessageProfileFallback()
 		}
@@ -1161,8 +1176,25 @@ func (dc *DiscordClient) applyMemberProfile(ctx context.Context, intent bridgev2
 	if avatarURL != "" {
 		profile.AvatarURL = &avatarURL
 	}
+
+	// Informational metadata for downstream consumers (mirrors legacy addMemberMeta).
+	var guildAvatarURL string
+	if msg.Member.Avatar != "" {
+		guildAvatarURL = discordgo.EndpointGuildMemberAvatar(msg.GuildID, msg.Author.ID, msg.Member.Avatar)
+	}
+	memberMeta := map[string]any{
+		"nick":       msg.Member.Nick,
+		"avatar_id":  msg.Member.Avatar,
+		"avatar_url": guildAvatarURL,
+		"avatar_mxc": string(avatarURL),
+	}
+
 	for _, part := range parts {
 		setPerMessageProfile(part, profile)
+		if part.Extra == nil {
+			part.Extra = make(map[string]any)
+		}
+		part.Extra["fi.mau.discord.guild_member_metadata"] = memberMeta
 	}
 }
 

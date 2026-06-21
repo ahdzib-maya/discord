@@ -47,10 +47,11 @@ type DiscordConfig struct {
 	ForbidDMingStrangers        bool   `yaml:"forbid_dming_strangers"`
 	DeletePortalOnChannelDelete bool   `yaml:"delete_portal_on_channel_delete"`
 	DeleteGuildOnLeave          bool   `yaml:"delete_guild_on_leave"`
-	SyncDirectChatList          bool   `yaml:"sync_direct_chat_list"`
 	CacheMedia                  string `yaml:"cache_media"`
-	PrivateChatPortalMeta       bool   `yaml:"private_chat_portal_meta"`
-	FederateRooms               bool   `yaml:"federate_rooms"`
+	EmbedFieldsAsTables         bool   `yaml:"embed_fields_as_tables"`
+	MuteChannelsOnCreate        bool   `yaml:"mute_channels_on_create"`
+	AutojoinThreadOnOpen        bool   `yaml:"autojoin_thread_on_open"`
+	StartupPrivateChannelLimit  int    `yaml:"startup_private_channel_create_limit"`
 	PortalMessageBuffer         int    `yaml:"portal_message_buffer"`
 	UseDiscordCDNUpload         bool   `yaml:"use_discord_cdn_upload"`
 	PrefixWebhookMessages       bool   `yaml:"prefix_webhook_messages"`
@@ -153,10 +154,11 @@ func doUpgradeNetwork(helper up.Helper) {
 	helper.Copy(up.Bool, "network", "forbid_dming_strangers")
 	helper.Copy(up.Bool, "network", "delete_portal_on_channel_delete")
 	helper.Copy(up.Bool, "network", "delete_guild_on_leave")
-	helper.Copy(up.Bool, "network", "sync_direct_chat_list")
 	helper.Copy(up.Str, "network", "cache_media")
-	helper.Copy(up.Bool, "network", "private_chat_portal_meta")
-	helper.Copy(up.Bool, "network", "federate_rooms")
+	helper.Copy(up.Bool, "network", "embed_fields_as_tables")
+	helper.Copy(up.Bool, "network", "mute_channels_on_create")
+	helper.Copy(up.Bool, "network", "autojoin_thread_on_open")
+	helper.Copy(up.Int, "network", "startup_private_channel_create_limit")
 	helper.Copy(up.Int, "network", "portal_message_buffer")
 	helper.Copy(up.Bool, "network", "use_discord_cdn_upload")
 	helper.Copy(up.Bool, "network", "prefix_webhook_messages")
@@ -264,9 +266,17 @@ func MigrateLegacyNetworkConfig(helper up.Helper) {
 	bridgeconfig.CopyToOtherLocation(helper, up.Bool, []string{"bridge", "forbid_dming_strangers"}, []string{"network", "forbid_dming_strangers"})
 	bridgeconfig.CopyToOtherLocation(helper, up.Bool, []string{"bridge", "delete_portal_on_channel_delete"}, []string{"network", "delete_portal_on_channel_delete"})
 	bridgeconfig.CopyToOtherLocation(helper, up.Bool, []string{"bridge", "delete_guild_on_leave"}, []string{"network", "delete_guild_on_leave"})
-	bridgeconfig.CopyToOtherLocation(helper, up.Bool, []string{"bridge", "sync_direct_chat_list"}, []string{"network", "sync_direct_chat_list"})
+	// sync_direct_chat_list and federate_rooms are framework-owned (matrix.*);
+	// the framework's legacymigrate.go already copies bridge.* → matrix.* for these.
+	// No connector-level copy to network.* is needed or useful.
 	bridgeconfig.CopyToOtherLocation(helper, up.Str, []string{"bridge", "cache_media"}, []string{"network", "cache_media"})
-	bridgeconfig.CopyToOtherLocation(helper, up.Bool, []string{"bridge", "federate_rooms"}, []string{"network", "federate_rooms"})
+	bridgeconfig.CopyToOtherLocation(helper, up.Bool, []string{"bridge", "embed_fields_as_tables"}, []string{"network", "embed_fields_as_tables"})
+	bridgeconfig.CopyToOtherLocation(helper, up.Bool, []string{"bridge", "mute_channels_on_create"}, []string{"network", "mute_channels_on_create"})
+	bridgeconfig.CopyToOtherLocation(helper, up.Bool, []string{"bridge", "autojoin_thread_on_open"}, []string{"network", "autojoin_thread_on_open"})
+	bridgeconfig.CopyToOtherLocation(helper, up.Int, []string{"bridge", "startup_private_channel_create_limit"}, []string{"network", "startup_private_channel_create_limit"})
+	// private_chat_portal_meta is framework-owned (bridge.private_chat_portal_meta);
+	// the framework's legacymigrate.go already converts the legacy string → bool at
+	// bridge.private_chat_portal_meta, which the framework then reads. No network.* copy needed.
 	bridgeconfig.CopyToOtherLocation(helper, up.Int, []string{"bridge", "portal_message_buffer"}, []string{"network", "portal_message_buffer"})
 	bridgeconfig.CopyToOtherLocation(helper, up.Bool, []string{"bridge", "use_discord_cdn_upload"}, []string{"network", "use_discord_cdn_upload"})
 	bridgeconfig.CopyToOtherLocation(helper, up.Bool, []string{"bridge", "prefix_webhook_messages"}, []string{"network", "prefix_webhook_messages"})

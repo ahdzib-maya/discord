@@ -302,12 +302,8 @@ func (dc *DiscordClient) handleMessageDelete(ctx context.Context, evt *discordgo
 }
 
 func (dc *DiscordClient) handleMessageDeleteBulk(ctx context.Context, evt *discordgo.MessageDeleteBulk) {
-	isDM := evt.GuildID == ""
-	var receiver networkid.UserLoginID
-	if isDM {
-		receiver = dc.userLogin.ID
-	}
-	portalKey := discordid.MakePortalKey(evt.ChannelID, receiver, isDM)
+	parentID := dc.threadParentID(evt.ChannelID)
+	portalKey := dc.portalKeyForMessage(evt.ChannelID, parentID, evt.GuildID)
 
 	for _, msgID := range evt.Messages {
 		localMsgID := msgID // capture for closure
@@ -331,12 +327,8 @@ func (dc *DiscordClient) handleMessageDeleteBulk(ctx context.Context, evt *disco
 // ---------------------------------------------------------------------------
 
 func (dc *DiscordClient) handleReactionAdd(ctx context.Context, evt *discordgo.MessageReactionAdd) {
-	isDM := evt.GuildID == ""
-	var receiver networkid.UserLoginID
-	if isDM {
-		receiver = dc.userLogin.ID
-	}
-	portalKey := discordid.MakePortalKey(evt.ChannelID, receiver, isDM)
+	parentID := dc.threadParentID(evt.ChannelID)
+	portalKey := dc.portalKeyForMessage(evt.ChannelID, parentID, evt.GuildID)
 	portal, err := dc.br.GetExistingPortalByKey(ctx, portalKey)
 	if err != nil {
 		dc.logger().Err(err).Str("discord_channel_id", evt.ChannelID).Msg("Failed to get portal for reaction")
@@ -363,12 +355,8 @@ func (dc *DiscordClient) handleReactionAdd(ctx context.Context, evt *discordgo.M
 }
 
 func (dc *DiscordClient) handleReactionRemove(ctx context.Context, evt *discordgo.MessageReactionRemove) {
-	isDM := evt.GuildID == ""
-	var receiver networkid.UserLoginID
-	if isDM {
-		receiver = dc.userLogin.ID
-	}
-	portalKey := discordid.MakePortalKey(evt.ChannelID, receiver, isDM)
+	parentID := dc.threadParentID(evt.ChannelID)
+	portalKey := dc.portalKeyForMessage(evt.ChannelID, parentID, evt.GuildID)
 	// Removal only needs the EmojiID to locate the existing reaction row; the
 	// Matrix key and extra content are not used by RemoteReactionRemove.
 	emojiID := discordReactionEmojiID(&evt.Emoji)

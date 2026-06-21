@@ -192,7 +192,9 @@ func (dc *DiscordClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.
 	// Convert the Matrix content into a Discord MessageSend. convertmatrix owns
 	// HTML→markdown, pills, allowed-mentions/silent-reply, reply refs and media
 	// upload. The bot intent is used to download Matrix-side media.
-	result, err := convertMatrixToDiscord(ctx, dc.br, dc.br.Bot, sess, msg.Portal, msg)
+	// threadID is forwarded so CDN attachment slots are prepared against the
+	// thread channel when sending into a thread (fix for finding #2/#13).
+	result, err := convertMatrixToDiscord(ctx, dc.br, dc.br.Bot, sess, msg.Portal, msg, threadID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to convert message: %w", err)
 	}
@@ -200,12 +202,12 @@ func (dc *DiscordClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.
 		return nil, fmt.Errorf("conversion produced no Discord message")
 	}
 	sendReq := result.Send
-
-	// convertmatrix builds the reply reference against the base channel; for a
-	// thread send the reference must point at the thread channel.
-	if sendReq.Reference != nil && threadID != "" {
-		sendReq.Reference.ChannelID = threadID
-	}
+	// sendReq.Reference.ChannelID is already set to the channel where the
+	// replied-to message lives (by makeReplyRef via convertmatrix). Do NOT
+	// unconditionally override it to threadID: when the replied-to message is
+	// in the parent channel, forcing ChannelID = threadID makes Discord reject
+	// the reference because that message ID doesn't exist in the thread
+	// (fix for finding #10).
 
 	// MSC3245 voice message → Discord voice-message flag.
 	if result.IsVoiceMessage {
@@ -245,8 +247,10 @@ func (dc *DiscordClient) handleRelayWebhookSend(
 	}
 
 	// Convert with sess=nil so convertmatrix skips user-only paths (CDN upload,
-	// MessageReference) and treats this as a webhook send.
-	result, err := convertMatrixToDiscord(ctx, dc.br, dc.br.Bot, nil, msg.Portal, msg)
+	// MessageReference) and treats this as a webhook send. threadID is forwarded
+	// for symmetry (relay path skips CDN upload so it has no effect today, but
+	// keeps the signature consistent).
+	result, err := convertMatrixToDiscord(ctx, dc.br, dc.br.Bot, nil, msg.Portal, msg, threadID)
 	if err != nil {
 		return nil, fmt.Errorf("relay: failed to convert message: %w", err)
 	}

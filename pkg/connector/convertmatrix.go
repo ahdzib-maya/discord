@@ -464,6 +464,10 @@ type MatrixConvertResult struct {
 //     caller is on the relay (webhook) path and CDN upload is skipped.
 //   - portal: the bridgev2.Portal the message is going to.
 //   - msg: the MatrixMessage from the framework.
+//   - threadID: the Discord thread channel ID when sending into a thread, or ""
+//     for non-thread sends. When non-empty, CDN attachment slots are prepared
+//     against the thread channel (not the parent portal channel) to match the
+//     ChannelMessageSendComplex target — legacy parity with portal.go ~1620.
 //
 // Called by handlematrix.go's HandleMatrixMessage.
 func convertMatrixToDiscord(
@@ -473,13 +477,20 @@ func convertMatrixToDiscord(
 	sess *discordgo.Session,
 	portal *bridgev2.Portal,
 	msg *bridgev2.MatrixMessage,
+	threadID string,
 ) (*MatrixConvertResult, error) {
 	content := msg.Content
 	isWebhookSend := sess == nil
 
-	// Work out which Discord channel ID to target (may be overridden to a thread
-	// ID by handlematrix.go before calling — we keep this symmetric with legacy).
+	// For CDN attachment slot preparation the channel must match the channel
+	// the message will be sent to. For thread sends that is the thread channel
+	// (threadID), not the parent portal channel. For non-thread sends it is
+	// the portal's own channel ID. This mirrors the legacy portal.go behaviour
+	// where channelID was set to threadID BEFORE ChannelAttachmentCreate.
 	channelID := string(portal.ID)
+	if threadID != "" {
+		channelID = threadID
+	}
 
 	// Reply reference (FR-36). Thread-ID scoping is handled in makeReplyRef.
 	var replyToUser id.UserID
@@ -561,7 +572,7 @@ func convertMatrixToDiscord(
 			}
 			sendReq.Attachments = []*discordgo.MessageAttachment{att}
 
-			if err = uploadToDiscordCDN(ctx, sess, channelID, att, data, ""); err != nil {
+			if err = uploadToDiscordCDN(ctx, sess, channelID, att, data, threadID); err != nil {
 				return nil, fmt.Errorf("error uploading via CDN v2: %w", err)
 			}
 		} else {

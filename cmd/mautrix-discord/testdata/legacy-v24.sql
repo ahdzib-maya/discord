@@ -186,10 +186,13 @@ INSERT INTO portal (dcid, receiver, other_user_id, type, dc_guild_id, dc_parent_
                     mxid, plain_name, name, name_set, friend_nick, topic, topic_set,
                     avatar, avatar_url, avatar_set, encrypted, in_space, first_event_id,
                     relay_webhook_id, relay_webhook_secret)
+-- This channel is relay-configured: relay_webhook_id/secret must survive into
+-- the portal metadata so relay sending keeps working after migration.
 VALUES
     ('200000000000000001', '', NULL, 0, '100000000000000001', '210000000000000001', '',
      '!chan:example.org', 'general', 'general', true, false, 'A topic', true,
-     '', '', false, false, '!guildspace:example.org', '$firstevent', NULL, NULL);
+     '', '', false, false, '!guildspace:example.org', '$firstevent',
+     'wh-123', 'whsecret-xyz');
 
 -- DM portal: receiver is the local user's discord id; other_user_id the remote user.
 INSERT INTO portal (dcid, receiver, other_user_id, type, dc_guild_id, dc_parent_id, dc_parent_receiver,
@@ -246,11 +249,22 @@ VALUES
     ('500000000000000030', '', '200000000000000001', '', '',
      1700000002000, 0, '', '$sysmsg', '');
 
--- 1 reaction (custom emoji) on the root message.
+-- Reactions. dc_emoji_name uses the REAL legacy storage format:
+--   custom  = "name:id" (NO angle brackets; main:portal.go fmt "%s:%s")
+--   unicode = the bare character
+-- 1) custom-emoji reaction on the (single-part, text) root message.
+-- 2) unicode reaction on the same root message (different sender to avoid PK clash).
+-- 3) custom-emoji reaction on the multi-attachment message; dc_first_attachment_id
+--    anchors it to the first attachment part (must NOT be dropped). [M]
 INSERT INTO reaction (dc_chan_id, dc_chan_receiver, dc_msg_id, dc_sender, dc_emoji_name,
                       dc_thread_id, dc_first_attachment_id, mxid)
-VALUES ('200000000000000001', '', '500000000000000010', '400000000000000001', '<:partyparrot:700000000000000001>',
-        '', '', '$reaction1');
+VALUES
+    ('200000000000000001', '', '500000000000000010', '400000000000000001', 'partyparrot:700000000000000001',
+     '', '', '$reaction1'),
+    ('200000000000000001', '', '500000000000000010', '400000000000000002', '👍',
+     '', '', '$reaction2'),
+    ('200000000000000001', '', '500000000000000020', '400000000000000001', 'partyparrot:700000000000000001',
+     '250000000000000001', '600000000000000001', '$reaction3');
 
 -- 1 role (rebuilt from gateway; NOT migrated into dc_role).
 INSERT INTO role (dc_guild_id, dcid, name, icon, mentionable, managed, hoist, color, position, permissions)

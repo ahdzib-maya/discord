@@ -52,10 +52,12 @@ SELECT
     true,                     -- name_is_custom
     false,                    -- in_space (spaces are never inside another space)
     'space',                  -- room_type
+    -- metadata: guild_bridging_mode maps legacy bridging_mode (0..3) to the
+    -- connector enum so per-guild bridging gating survives the migration. [M]
     -- only: postgres
-    jsonb_build_object('channel_type', 0, 'guild_id', dcid)
+    jsonb_build_object('channel_type', 0, 'guild_id', dcid, 'guild_bridging_mode', CASE bridging_mode WHEN 0 THEN 'nothing' WHEN 1 THEN 'if-portal-exists' WHEN 2 THEN 'create-on-message' WHEN 3 THEN 'everything' ELSE 'create-on-message' END)
     -- only: sqlite (line commented)
---  json_object('channel_type', 0, 'guild_id', dcid)
+--  json_object('channel_type', 0, 'guild_id', dcid, 'guild_bridging_mode', CASE bridging_mode WHEN 0 THEN 'nothing' WHEN 1 THEN 'if-portal-exists' WHEN 2 THEN 'create-on-message' WHEN 3 THEN 'everything' ELSE 'create-on-message' END)
 FROM guild_old;
 
 -- ============================================================================
@@ -100,10 +102,12 @@ SELECT
         WHEN type = 4 THEN 'space'  -- guild categories are Matrix spaces (legacy parity)
         ELSE ''
     END,                      -- room_type
+    -- metadata: carry the per-portal relay webhook credentials so relay-mode
+    -- portals keep sending via webhook after migration (PortalMeta.RelayWebhook*). [H]
     -- only: postgres
-    jsonb_build_object('channel_type', type, 'guild_id', COALESCE(dc_guild_id, ''))
+    jsonb_build_object('channel_type', type, 'guild_id', COALESCE(dc_guild_id, ''), 'relay_webhook_id', COALESCE(relay_webhook_id, ''), 'relay_webhook_secret', COALESCE(relay_webhook_secret, ''))
     -- only: sqlite (line commented)
---  json_object('channel_type', type, 'guild_id', COALESCE(dc_guild_id, ''))
+--  json_object('channel_type', type, 'guild_id', COALESCE(dc_guild_id, ''), 'relay_webhook_id', COALESCE(relay_webhook_id, ''), 'relay_webhook_secret', COALESCE(relay_webhook_secret, ''))
 FROM portal_old;
 
 -- ============================================================================
@@ -159,6 +163,11 @@ DELETE FROM reaction_old WHERE NOT EXISTS(
 --    thread_root_id= thread_old.parent_chan_id || '-' || root_msg_dcid [C3]
 --    edit_count    = 1 if dc_edit_timestamp<>0 else 0               [M7]
 --    metadata      = {discord_id, edit_ts?}                          [M7]
+--      edit_ts is MessageMeta.EditTimestamp (*time.Time, json "edit_ts"), so it
+--      MUST be an RFC3339 string, not the raw bigint, or Message.Scan fails to
+--      unmarshal. dc_edit_timestamp is nanoseconds (legacy UnixNano); convert to
+--      a 'YYYY-MM-DDTHH:MM:SS.ffffffZ' UTC string that round-trips through
+--      Go's time.Time JSON decoder. [H]
 -- ============================================================================
 INSERT INTO message (
     bridge_id, id, part_id, mxid, room_id, room_receiver, sender_id,
@@ -192,9 +201,9 @@ SELECT
     NULL,                                      -- reply_to_part_id
     NULL,                                      -- send_txn_id
     -- only: postgres
-    jsonb_build_object('discord_id', m.dcid) || (CASE WHEN m.dc_edit_timestamp <> 0 THEN jsonb_build_object('edit_ts', m.dc_edit_timestamp) ELSE '{}'::jsonb END)
+    jsonb_build_object('discord_id', m.dcid) || (CASE WHEN m.dc_edit_timestamp <> 0 THEN jsonb_build_object('edit_ts', to_char(to_timestamp(m.dc_edit_timestamp / 1e9) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')) ELSE '{}'::jsonb END)
     -- only: sqlite (line commented)
---  CASE WHEN m.dc_edit_timestamp <> 0 THEN json_object('discord_id', m.dcid, 'edit_ts', m.dc_edit_timestamp) ELSE json_object('discord_id', m.dcid) END
+--  CASE WHEN m.dc_edit_timestamp <> 0 THEN json_object('discord_id', m.dcid, 'edit_ts', strftime('%Y-%m-%dT%H:%M:%fZ', m.dc_edit_timestamp / 1000000000.0, 'unixepoch')) ELSE json_object('discord_id', m.dcid) END
 FROM message_old m
 LEFT JOIN thread_old t
     ON t.dcid = m.dc_thread_id AND t.receiver = m.dc_chan_receiver; -- [C3]
@@ -223,10 +232,20 @@ WHERE message.bridge_id = '' AND pc.count = 1
 
 -- ============================================================================
 -- 6. reaction_old -> reaction
---    emoji split: custom <:name:id>/<a:name:id> -> emoji_id=id, emoji=name;
---    unicode -> emoji_id=char, emoji=char. [M10]
+--    emoji split (must byte-match the live gateway path discordEmojiToNetworkID
+--    in handlediscord.go, which is authoritative for PK matching, and the
+--    backfill emoji string in backfill.go): legacy dc_emoji_name stores a custom
+--    emoji as "name:id" (NO angle brackets; main:portal.go fmt "%s:%s"). So:
+--      custom ("name:digits"): emoji_id = the bare snowflake (id), emoji = ":name:"
+--      unicode (no ':' / non-numeric tail): emoji_id = '' (empty!), emoji = char
+--    emoji_id is part of the reaction PRIMARY KEY, so it MUST equal what the live
+--    add/remove path computes or migrated reactions can never be deduped/removed. [C/H]
+--    NB: use split_part on Postgres; instr/substr (SQLite-only) lives strictly
+--    under "-- only: sqlite" so the unguarded instr() never reaches Postgres. [C]
 --    timestamp from the parent message; sender_mxid=''. [M10]
---    message_part_id='' because reactions always target the collapsed message.
+--    message_part_id targets the message's FIRST part (collapsed '' for text /
+--    single-attachment, attachment-0-... for multi-attachment) so reactions on
+--    attachment-only messages aren't dropped. [M]
 -- ============================================================================
 INSERT INTO reaction (
     bridge_id, message_id, message_part_id, sender_id, sender_mxid,
@@ -235,21 +254,20 @@ INSERT INTO reaction (
 SELECT
     '',                                                -- bridge_id
     r.dc_chan_id || '-' || r.dc_msg_id,                -- message_id
-    '',                                                -- message_part_id (collapsed)
+    m.part_id,                                         -- message_part_id (the message's first part) [M]
     r.dc_sender,                                       -- sender_id
     '',                                                -- sender_mxid [M10]
-    -- emoji_id: custom emoji snowflake, else the unicode character.
-    CASE
-        WHEN r.dc_emoji_name LIKE '<:%:%>'  THEN substr(r.dc_emoji_name, instr(substr(r.dc_emoji_name, 4), ':') + 4, length(r.dc_emoji_name) - instr(substr(r.dc_emoji_name, 4), ':') - 4)
-        WHEN r.dc_emoji_name LIKE '<a:%:%>' THEN substr(r.dc_emoji_name, instr(substr(r.dc_emoji_name, 5), ':') + 5, length(r.dc_emoji_name) - instr(substr(r.dc_emoji_name, 5), ':') - 5)
-        ELSE r.dc_emoji_name
-    END,                                               -- emoji_id [M10]
-    -- emoji: rendered name for custom emoji, else the unicode character.
-    CASE
-        WHEN r.dc_emoji_name LIKE '<:%:%>'  THEN substr(r.dc_emoji_name, 3, instr(substr(r.dc_emoji_name, 3), ':') - 1)
-        WHEN r.dc_emoji_name LIKE '<a:%:%>' THEN substr(r.dc_emoji_name, 4, instr(substr(r.dc_emoji_name, 4), ':') - 1)
-        ELSE r.dc_emoji_name
-    END,                                               -- emoji [M10]
+    -- emoji_id: bare custom-emoji snowflake; '' for unicode (matches the live
+    -- discordEmojiToNetworkID path, which the reaction PK is keyed on). [C/H]
+    -- only: postgres
+    CASE WHEN r.dc_emoji_name ~ '^[^:]+:[0-9]+$' THEN split_part(r.dc_emoji_name, ':', 2) ELSE '' END,
+    -- only: sqlite (line commented)
+--  CASE WHEN instr(r.dc_emoji_name, ':') > 0 AND substr(r.dc_emoji_name, instr(r.dc_emoji_name, ':') + 1) GLOB '[0-9]*' AND substr(r.dc_emoji_name, instr(r.dc_emoji_name, ':') + 1) NOT GLOB '*[^0-9]*' THEN substr(r.dc_emoji_name, instr(r.dc_emoji_name, ':') + 1) ELSE '' END,
+    -- emoji: ":name:" for custom (backfill convention), else the unicode char. [M10]
+    -- only: postgres
+    CASE WHEN r.dc_emoji_name ~ '^[^:]+:[0-9]+$' THEN ':' || split_part(r.dc_emoji_name, ':', 1) || ':' ELSE r.dc_emoji_name END,
+    -- only: sqlite (line commented)
+--  CASE WHEN instr(r.dc_emoji_name, ':') > 0 AND substr(r.dc_emoji_name, instr(r.dc_emoji_name, ':') + 1) GLOB '[0-9]*' AND substr(r.dc_emoji_name, instr(r.dc_emoji_name, ':') + 1) NOT GLOB '*[^0-9]*' THEN ':' || substr(r.dc_emoji_name, 1, instr(r.dc_emoji_name, ':') - 1) || ':' ELSE r.dc_emoji_name END,
     r.dc_chan_id,                                      -- room_id
     '',                                                -- room_receiver (filled for DMs by step 9)
     r.mxid,
@@ -262,8 +280,18 @@ FROM reaction_old r
 JOIN message m
     ON m.bridge_id = ''
    AND m.id = r.dc_chan_id || '-' || r.dc_msg_id
-   AND m.part_id = ''
-   AND m.room_receiver = '';
+   AND m.room_receiver = ''
+   -- Target the message's FIRST part: '' for collapsed text/single-attachment
+   -- messages, attachment-0-... for multi-attachment messages. Requiring
+   -- part_id='' would drop reactions on attachment-only multi-part messages. [M]
+   AND m.part_id = (
+       SELECT mp.part_id FROM message mp
+       WHERE mp.bridge_id = ''
+         AND mp.id = r.dc_chan_id || '-' || r.dc_msg_id
+         AND mp.room_receiver = ''
+       ORDER BY mp.part_id
+       LIMIT 1
+   );
 
 -- ============================================================================
 -- 7. user_old -> "user" + user_login

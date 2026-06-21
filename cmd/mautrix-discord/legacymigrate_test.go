@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"go.mau.fi/util/dbutil"
 	_ "go.mau.fi/util/dbutil/litestream" // registers the sqlite3-fk-wal driver
@@ -21,6 +22,7 @@ import (
 	bridgev2upgrades "maunium.net/go/mautrix/bridgev2/database/upgrades"
 	"maunium.net/go/mautrix/bridgev2/matrix/mxmain"
 
+	"go.mau.fi/mautrix-discord/pkg/connector"
 	"go.mau.fi/mautrix-discord/pkg/discordid"
 )
 
@@ -105,6 +107,14 @@ func queryString(t *testing.T, db *dbutil.Database, query string, args ...any) s
 }
 
 func TestLegacyMigrate(t *testing.T) {
+	// NOTE: this test runs the migration on SQLite only, so it CANNOT catch
+	// Postgres-only failures such as an unguarded SQLite function (e.g. instr(),
+	// GLOB) leaking into a "-- only: postgres" / shared branch — SQLite would
+	// happily execute it while Postgres raises "function ... does not exist" at
+	// plan time and aborts the whole migration. The reaction emoji split is
+	// therefore written with split_part/regex on Postgres and the SQLite-only
+	// instr()/substr()/GLOB strictly under "-- only: sqlite". When editing the
+	// SQL, keep every dialect-specific function inside its "-- only:" branch.
 	db := setupLegacyDB(t)
 	runMigration(t, db)
 	ctx := context.Background()
@@ -122,9 +132,9 @@ func TestLegacyMigrate(t *testing.T) {
 		if got := queryCount(t, db, "SELECT COUNT(*) FROM message"); got != 4 {
 			t.Errorf("message count = %d, want 4", got)
 		}
-		// 1 reaction.
-		if got := queryCount(t, db, "SELECT COUNT(*) FROM reaction"); got != 1 {
-			t.Errorf("reaction count = %d, want 1", got)
+		// 3 reactions: custom + unicode on rootmsg, custom on multi-attachment msg.
+		if got := queryCount(t, db, "SELECT COUNT(*) FROM reaction"); got != 3 {
+			t.Errorf("reaction count = %d, want 3", got)
 		}
 		// 1 local user + 1 user_login.
 		if got := queryCount(t, db, `SELECT COUNT(*) FROM "user"`); got != 1 {
@@ -294,26 +304,98 @@ func TestLegacyMigrate(t *testing.T) {
 		}
 	})
 
-	t.Run("ReactionEmojiSplit", func(t *testing.T) {
-		// Custom emoji <:partyparrot:700...> -> emoji_id=700..., emoji=partyparrot.
-		reactMsgID := string(discordid.MakeMessageID("200000000000000001", "500000000000000010"))
-		emojiID := queryString(t, db, "SELECT emoji_id FROM reaction WHERE message_id=$1", reactMsgID)
-		emoji := queryString(t, db, "SELECT emoji FROM reaction WHERE message_id=$1", reactMsgID)
-		if emojiID != "700000000000000001" {
-			t.Errorf("reaction emoji_id = %q, want 700000000000000001", emojiID)
+	t.Run("EditTimestampRFC3339", func(t *testing.T) {
+		// MessageMeta.EditTimestamp is *time.Time (json "edit_ts"); the migration
+		// must write an RFC3339 STRING (not the raw bigint), or Message.Scan fails
+		// to json-unmarshal into time.Time. The edited part is the multi-attachment-a
+		// row (dc_edit_timestamp=1700000005000000000 ns). Find the row that carries
+		// edit_ts and verify it round-trips into the typed MessageMeta struct.
+		multiID := string(discordid.MakeMessageID("200000000000000001", "500000000000000020"))
+		want0 := string(discordid.MakePartID(0, "600000000000000001"))
+		meta := queryString(t, db, "SELECT metadata FROM message WHERE id=$1 AND part_id=$2", multiID, want0)
+		var mm connector.MessageMeta
+		if err := json.Unmarshal([]byte(meta), &mm); err != nil {
+			t.Fatalf("metadata does not unmarshal into MessageMeta: %v (%s)", err, meta)
 		}
-		if emoji != "partyparrot" {
-			t.Errorf("reaction emoji = %q, want partyparrot", emoji)
+		if mm.EditTimestamp == nil {
+			t.Fatalf("MessageMeta.EditTimestamp is nil, want a parsed time (metadata=%s)", meta)
+		}
+		// 1700000005000000000 ns == 2023-11-14T22:13:25Z.
+		want := time.Unix(0, 1700000005000000000).UTC()
+		if !mm.EditTimestamp.UTC().Equal(want) {
+			t.Errorf("EditTimestamp = %s, want %s", mm.EditTimestamp.UTC(), want)
+		}
+		// The raw JSON value must be a string, not a bare number.
+		var raw map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(meta), &raw); err != nil {
+			t.Fatalf("metadata not valid json: %v", err)
+		}
+		if v := string(raw["edit_ts"]); len(v) == 0 || v[0] != '"' {
+			t.Errorf("edit_ts raw json = %s, want a quoted RFC3339 string", v)
+		}
+	})
+
+	t.Run("ReactionEmojiSplit", func(t *testing.T) {
+		// Legacy custom emoji is stored "name:id" (no angle brackets). The migration
+		// must produce emoji_id = the bare snowflake and emoji = ":name:" so the rows
+		// byte-match the live discordEmojiToNetworkID / backfill paths (the reaction
+		// PK is keyed on emoji_id). See dc_emoji_name='partyparrot:700...' in fixture.
+		reactMsgID := string(discordid.MakeMessageID("200000000000000001", "500000000000000010"))
+		// The custom reaction (sender Alice) -> emoji_id=700..., emoji=:partyparrot:.
+		emojiID := queryString(t, db, "SELECT emoji_id FROM reaction WHERE message_id=$1 AND sender_id='400000000000000001'", reactMsgID)
+		emoji := queryString(t, db, "SELECT emoji FROM reaction WHERE message_id=$1 AND sender_id='400000000000000001'", reactMsgID)
+		if emojiID != "700000000000000001" {
+			t.Errorf("custom reaction emoji_id = %q, want 700000000000000001 (bare snowflake)", emojiID)
+		}
+		if emoji != ":partyparrot:" {
+			t.Errorf("custom reaction emoji = %q, want :partyparrot: (backfill shortcode)", emoji)
 		}
 		// timestamp inherited from the parent message (ns).
-		ts := queryCount(t, db, "SELECT timestamp FROM reaction WHERE message_id=$1", reactMsgID)
+		ts := queryCount(t, db, "SELECT timestamp FROM reaction WHERE message_id=$1 AND sender_id='400000000000000001'", reactMsgID)
 		if int64(ts) != 1700000000000*1000000 {
 			t.Errorf("reaction timestamp = %d, want %d (parent msg ns)", ts, int64(1700000000000)*1000000)
 		}
 		// sender_mxid empty.
-		smx := queryString(t, db, "SELECT sender_mxid FROM reaction WHERE message_id=$1", reactMsgID)
+		smx := queryString(t, db, "SELECT sender_mxid FROM reaction WHERE message_id=$1 AND sender_id='400000000000000001'", reactMsgID)
 		if smx != "" {
 			t.Errorf("reaction sender_mxid = %q, want ''", smx)
+		}
+	})
+
+	t.Run("ReactionUnicodeEmptyEmojiID", func(t *testing.T) {
+		// Unicode reactions MUST get emoji_id='' to match the live gateway path
+		// (discordEmojiToNetworkID returns "" for unicode). emoji_id is part of the
+		// reaction PK, so a non-empty value would break live remove/dedup. The
+		// emoji column keeps the character. (Fixture: 👍 from sender Bob.)
+		reactMsgID := string(discordid.MakeMessageID("200000000000000001", "500000000000000010"))
+		emojiID := queryString(t, db, "SELECT emoji_id FROM reaction WHERE message_id=$1 AND sender_id='400000000000000002'", reactMsgID)
+		emoji := queryString(t, db, "SELECT emoji FROM reaction WHERE message_id=$1 AND sender_id='400000000000000002'", reactMsgID)
+		if emojiID != "" {
+			t.Errorf("unicode reaction emoji_id = %q, want '' (empty, matches live path)", emojiID)
+		}
+		if emoji != "👍" {
+			t.Errorf("unicode reaction emoji = %q, want 👍", emoji)
+		}
+	})
+
+	t.Run("ReactionOnMultiAttachmentMessage", func(t *testing.T) {
+		// A reaction on an attachment-only multi-part message must NOT be dropped:
+		// it targets the message's FIRST part (attachment-0-...), which is what the
+		// live path resolves via GetFirstPartByID (ORDER BY part_id ASC). A naive
+		// part_id='' join would find no row and silently drop this reaction. [M]
+		multiID := string(discordid.MakeMessageID("200000000000000001", "500000000000000020"))
+		wantPart := string(discordid.MakePartID(0, "600000000000000001"))
+		got := queryCount(t, db, "SELECT COUNT(*) FROM reaction WHERE message_id=$1", multiID)
+		if got != 1 {
+			t.Fatalf("multi-attachment reaction count = %d, want 1 (reaction must not be dropped)", got)
+		}
+		part := queryString(t, db, "SELECT message_part_id FROM reaction WHERE message_id=$1", multiID)
+		if part != wantPart {
+			t.Errorf("multi-attachment reaction message_part_id = %q, want %q (first part)", part, wantPart)
+		}
+		emojiID := queryString(t, db, "SELECT emoji_id FROM reaction WHERE message_id=$1", multiID)
+		if emojiID != "700000000000000001" {
+			t.Errorf("multi-attachment reaction emoji_id = %q, want 700000000000000001", emojiID)
 		}
 	})
 
@@ -371,6 +453,45 @@ func TestLegacyMigrate(t *testing.T) {
 		}
 		if parsed["is_webhook"] != true {
 			t.Errorf("ghost.metadata.is_webhook = %v, want true", parsed["is_webhook"])
+		}
+	})
+
+	t.Run("RelayWebhookCredsPreserved", func(t *testing.T) {
+		// The guild channel was relay-configured; relay_webhook_id/secret must
+		// survive into PortalMeta so relay sending keeps working (FR-44).
+		meta := queryString(t, db, "SELECT metadata FROM portal WHERE id='200000000000000001'")
+		var pm connector.PortalMeta
+		if err := json.Unmarshal([]byte(meta), &pm); err != nil {
+			t.Fatalf("portal metadata does not unmarshal into PortalMeta: %v (%s)", err, meta)
+		}
+		if pm.RelayWebhookID != "wh-123" {
+			t.Errorf("PortalMeta.RelayWebhookID = %q, want wh-123", pm.RelayWebhookID)
+		}
+		if pm.RelayWebhookSecret != "whsecret-xyz" {
+			t.Errorf("PortalMeta.RelayWebhookSecret = %q, want whsecret-xyz", pm.RelayWebhookSecret)
+		}
+		// A non-relay portal (the DM) must NOT gain relay creds (omitempty -> absent).
+		dmMeta := queryString(t, db, "SELECT metadata FROM portal WHERE id='300000000000000001'")
+		var dmPM connector.PortalMeta
+		if err := json.Unmarshal([]byte(dmMeta), &dmPM); err != nil {
+			t.Fatalf("DM portal metadata invalid: %v (%s)", err, dmMeta)
+		}
+		if dmPM.RelayWebhookID != "" || dmPM.RelayWebhookSecret != "" {
+			t.Errorf("DM portal relay creds = (%q,%q), want empty", dmPM.RelayWebhookID, dmPM.RelayWebhookSecret)
+		}
+	})
+
+	t.Run("GuildBridgingModeMapped", func(t *testing.T) {
+		// guild_old.bridging_mode (3=everything) must map to the connector enum in
+		// the guild-space portal metadata so per-guild gating survives (FR-45).
+		spaceID := string(discordid.MakeGuildPortalID("100000000000000001"))
+		meta := queryString(t, db, "SELECT metadata FROM portal WHERE id=$1 AND room_type='space'", spaceID)
+		var pm connector.PortalMeta
+		if err := json.Unmarshal([]byte(meta), &pm); err != nil {
+			t.Fatalf("guild portal metadata does not unmarshal into PortalMeta: %v (%s)", err, meta)
+		}
+		if pm.GuildBridgingMode != connector.BridgingModeEverything {
+			t.Errorf("PortalMeta.GuildBridgingMode = %q, want %q", pm.GuildBridgingMode, connector.BridgingModeEverything)
 		}
 	})
 

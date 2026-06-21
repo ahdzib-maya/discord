@@ -54,6 +54,7 @@ import (
 	"github.com/rs/zerolog"
 	"go.mau.fi/util/ffmpeg"
 	"go.mau.fi/util/variationselector"
+	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/bridgev2/networkid"
@@ -101,7 +102,7 @@ func (dc *DiscordConnector) reuploadDiscordFile(
 	converter func([]byte) ([]byte, string, error),
 ) (*uploadResult, error) {
 	log := zerolog.Ctx(ctx)
-	encrypted := portalIsEncrypted(portal)
+	encrypted := dc.portalIsEncrypted(ctx, portal)
 	cacheable := dc.Config.CacheMedia != "never" && (dc.Config.CacheMedia == "always" || !encrypted)
 
 	if cacheable {
@@ -161,18 +162,48 @@ func (dc *DiscordConnector) reuploadDiscordFile(
 	return res, nil
 }
 
-// portalIsEncrypted reports whether media for this portal should be treated as
-// encrypted for the dc_file cache key. The framework's
-// UploadMedia(portal.MXID, ...) is authoritative for whether bytes are actually
-// encrypted; this only keys the cache so a plaintext upload isn't reused for an
-// E2EE room. We conservatively treat media as plaintext unless we positively
-// know the room is encrypted — a plaintext-keyed entry simply won't be reused
-// for an encrypted room, so this is safe.
+// portalIsEncrypted reports whether media for this portal is encrypted, used as
+// the (url, encrypted) dc_file cache key (legacy parity: copyAttachmentToMatrix
+// was keyed on portal.Encrypted). Getting this right is a correctness
+// requirement, not an optimization: the framework's UploadMedia(portal.MXID,
+// ...) is authoritative for whether bytes are actually encrypted, so this MUST
+// agree with it. A wrong value lets a plaintext mxc be reused in an E2EE room
+// (and vice-versa) and drops/attaches DecryptionInfo incorrectly on cache hits.
 //
-// TODO(group): once bridgev2 exposes per-portal encryption state cleanly, key
-// the cache on the real value.
-func portalIsEncrypted(_ *bridgev2.Portal) bool {
-	return false
+// bridgev2 doesn't expose per-portal encryption on *bridgev2.Portal directly
+// (unlike legacy's portal.Encrypted); the source of truth is the Matrix state
+// store's m.room.encryption event, the same thing the framework's internal
+// isEncrypted() consults. We read it through the optional
+// MatrixConnectorWithArbitraryRoomState.GetStateEvent interface (already
+// implemented by the bundled Matrix connector). A nil portal or a portal whose
+// Matrix room doesn't exist yet is treated as plaintext.
+func (dc *DiscordConnector) portalIsEncrypted(ctx context.Context, portal *bridgev2.Portal) bool {
+	if portal == nil || portal.MXID == "" {
+		return false
+	}
+	stateGetter, ok := dc.br.Matrix.(bridgev2.MatrixConnectorWithArbitraryRoomState)
+	if !ok {
+		// Matrix connector doesn't expose room state lookups; fall back to
+		// treating media as plaintext (the conservative cache key).
+		return false
+	}
+	evt, err := stateGetter.GetStateEvent(ctx, portal.MXID, event.StateEncryption, "")
+	if err != nil {
+		// A room with no m.room.encryption state event is simply unencrypted;
+		// the homeserver answers that with M_NOT_FOUND. Treat it as plaintext
+		// silently and only warn on genuine lookup failures.
+		if !errors.Is(err, mautrix.MNotFound) {
+			zerolog.Ctx(ctx).Warn().Err(err).
+				Str("room_id", portal.MXID.String()).
+				Msg("Failed to look up room encryption state for media cache key; treating as plaintext")
+		}
+		return false
+	}
+	if evt == nil {
+		return false
+	}
+	content, ok := evt.Content.Parsed.(*event.EncryptionEventContent)
+	return ok && content.Algorithm == id.AlgorithmMegolmV1
 }
 
 // fileToUploadResult converts a cached dc_file row into an uploadResult.
@@ -286,7 +317,15 @@ func downloadDiscordAttachment(cli *http.Client, url string, maxSize int64) ([]b
 		} else if length > maxSize {
 			return nil, fmt.Errorf("attachment too large (%d > %d)", length, maxSize)
 		}
-		return io.ReadAll(resp.Body)
+		// Don't trust the Content-Length header: a lying small value would
+		// otherwise let an oversized body stream unbounded into memory. Bound
+		// the actual read the same way as the no-Content-Length branch below.
+		var mbe *http.MaxBytesError
+		data, err := io.ReadAll(http.MaxBytesReader(nil, resp.Body, maxSize))
+		if err != nil && errors.As(err, &mbe) {
+			return nil, fmt.Errorf("attachment too large (over %d)", maxSize)
+		}
+		return data, err
 	}
 	var mbe *http.MaxBytesError
 	data, err := io.ReadAll(http.MaxBytesReader(nil, resp.Body, maxSize))
@@ -659,14 +698,16 @@ func cleanupConvertedStickerInfo(content *event.MessageEventContent) {
 		content.Info.Width = DiscordStickerSize
 		content.Info.Height = DiscordStickerSize
 	} else if content.Info.Width > DiscordStickerSize || content.Info.Height > DiscordStickerSize {
-		if content.Info.Width > content.Info.Height {
-			content.Info.Height /= content.Info.Width / DiscordStickerSize
+		// Scale the larger dimension down to DiscordStickerSize and the other
+		// proportionally with a single division (other * target / larger).
+		// A two-step `other / (larger / target)` truncates the intermediate
+		// ratio and divides by zero whenever the smaller side is < target
+		// (e.g. 100x250 -> 100/(250/160)==100/1, or width<target -> /0).
+		if content.Info.Width >= content.Info.Height {
+			content.Info.Height = max(1, content.Info.Height*DiscordStickerSize/content.Info.Width)
 			content.Info.Width = DiscordStickerSize
-		} else if content.Info.Width < content.Info.Height {
-			content.Info.Width /= content.Info.Height / DiscordStickerSize
-			content.Info.Height = DiscordStickerSize
 		} else {
-			content.Info.Width = DiscordStickerSize
+			content.Info.Width = max(1, content.Info.Width*DiscordStickerSize/content.Info.Height)
 			content.Info.Height = DiscordStickerSize
 		}
 	}

@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 
@@ -571,6 +572,11 @@ func makeUserAvatar(guildID, userID, avatarID string) *bridgev2.Avatar {
 	}
 }
 
+// maxMediaDownloadSize bounds avatar/icon downloads. These assets (guild/group
+// icons, user avatars) are small; the bound guards against a malicious or buggy
+// upstream streaming an unbounded body into memory.
+const maxMediaDownloadSize = 100 * 1024 * 1024
+
 // downloadMedia fetches a URL and returns the raw bytes.
 func downloadMedia(ctx context.Context, url string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
@@ -585,16 +591,18 @@ func downloadMedia(ctx context.Context, url string) ([]byte, error) {
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("unexpected status %d fetching %s", resp.StatusCode, url)
 	}
-	buf := make([]byte, 0, resp.ContentLength)
-	tmp := make([]byte, 32*1024)
-	for {
-		n, readErr := resp.Body.Read(tmp)
-		buf = append(buf, tmp[:n]...)
-		if readErr != nil {
-			break
-		}
+	// io.ReadAll propagates non-EOF read errors (e.g. a truncated response)
+	// instead of silently returning a partial buffer, and MaxBytesReader bounds
+	// the read regardless of any Content-Length the server claims.
+	var mbe *http.MaxBytesError
+	data, err := io.ReadAll(http.MaxBytesReader(nil, resp.Body, maxMediaDownloadSize))
+	if err != nil && errors.As(err, &mbe) {
+		return nil, fmt.Errorf("media too large (over %d) fetching %s", maxMediaDownloadSize, url)
 	}
-	return buf, nil
+	if err != nil {
+		return nil, fmt.Errorf("failed to read media body from %s: %w", url, err)
+	}
+	return data, nil
 }
 
 // --- GetUserInfo ---

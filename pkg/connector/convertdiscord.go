@@ -422,7 +422,7 @@ func (dc *DiscordConnector) resolveCustomEmojiMXC(ctx context.Context, _ *bridge
 //
 // handlediscord is responsible for putting the returned shortcode into the
 // reaction event's Extra["com.beeper.reaction.shortcode"], and for building the
-// networkid.EmojiID ("<name>:<id>" for custom, the char for Unicode).
+// networkid.EmojiID ("name:id" for custom emoji, "" for Unicode).
 func (dc *DiscordClient) ConvertReactionEmoji(ctx context.Context, portal *bridgev2.Portal, emoji *discordgo.Emoji) (matrixKey, shortcode string) {
 	if emoji == nil {
 		return "", ""
@@ -1276,7 +1276,15 @@ func (dc *DiscordClient) replyTo(portal *bridgev2.Portal, msg *discordgo.Message
 	}
 	channelID := ref.ChannelID
 	if channelID == "" {
-		channelID = discordid.ParsePortalID(portal.ID)
+		// When ChannelID is absent in the reference, prefer the message's own
+		// channel (msg.ChannelID) if it differs from the portal channel — this
+		// handles replies inside threads, where the message lives in the thread
+		// channel rather than the parent portal channel.
+		if threadID := threadIDForMessage(portal, msg); threadID != "" {
+			channelID = threadID
+		} else {
+			channelID = discordid.ParsePortalID(portal.ID)
+		}
 	}
 	return &networkid.MessageOptionalPartID{
 		MessageID: discordid.MakeMessageID(channelID, ref.MessageID),

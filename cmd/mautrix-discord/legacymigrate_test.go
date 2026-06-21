@@ -337,15 +337,15 @@ func TestLegacyMigrate(t *testing.T) {
 
 	t.Run("ReactionEmojiSplit", func(t *testing.T) {
 		// Legacy custom emoji is stored "name:id" (no angle brackets). The migration
-		// must produce emoji_id = the bare snowflake and emoji = ":name:" so the rows
-		// byte-match the live discordEmojiToNetworkID / backfill paths (the reaction
+		// must produce emoji_id = the full "name:id" and emoji = ":name:" so the rows
+		// byte-match the live discordReactionEmojiID / backfill paths (the reaction
 		// PK is keyed on emoji_id). See dc_emoji_name='partyparrot:700...' in fixture.
 		reactMsgID := string(discordid.MakeMessageID("200000000000000001", "500000000000000010"))
-		// The custom reaction (sender Alice) -> emoji_id=700..., emoji=:partyparrot:.
+		// The custom reaction (sender Alice) -> emoji_id=partyparrot:700..., emoji=:partyparrot:.
 		emojiID := queryString(t, db, "SELECT emoji_id FROM reaction WHERE message_id=$1 AND sender_id='400000000000000001'", reactMsgID)
 		emoji := queryString(t, db, "SELECT emoji FROM reaction WHERE message_id=$1 AND sender_id='400000000000000001'", reactMsgID)
-		if emojiID != "700000000000000001" {
-			t.Errorf("custom reaction emoji_id = %q, want 700000000000000001 (bare snowflake)", emojiID)
+		if emojiID != "partyparrot:700000000000000001" {
+			t.Errorf("custom reaction emoji_id = %q, want partyparrot:700000000000000001 (name:id)", emojiID)
 		}
 		if emoji != ":partyparrot:" {
 			t.Errorf("custom reaction emoji = %q, want :partyparrot: (backfill shortcode)", emoji)
@@ -394,8 +394,8 @@ func TestLegacyMigrate(t *testing.T) {
 			t.Errorf("multi-attachment reaction message_part_id = %q, want %q (first part)", part, wantPart)
 		}
 		emojiID := queryString(t, db, "SELECT emoji_id FROM reaction WHERE message_id=$1", multiID)
-		if emojiID != "700000000000000001" {
-			t.Errorf("multi-attachment reaction emoji_id = %q, want 700000000000000001", emojiID)
+		if emojiID != "partyparrot:700000000000000001" {
+			t.Errorf("multi-attachment reaction emoji_id = %q, want partyparrot:700000000000000001 (name:id)", emojiID)
 		}
 	})
 

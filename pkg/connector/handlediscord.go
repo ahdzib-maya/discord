@@ -391,12 +391,13 @@ func (dc *DiscordClient) handleReactionRemove(ctx context.Context, evt *discordg
 }
 
 // discordReactionEmojiID returns the canonical networkid.EmojiID for a Discord
-// reaction emoji. Custom emojis carry the bare snowflake ID (matching the
-// legacymigrate SQL emoji_id column and the backfill reaction encoding);
-// standard Unicode emoji return an empty EmojiID.
+// reaction emoji. Custom emojis carry the "name:id" encoding (matching the
+// legacy bridge, the legacymigrate SQL emoji_id column, the backfill reaction
+// encoding, and the Discord REST removal API arg); standard Unicode emoji
+// return an empty EmojiID.
 func discordReactionEmojiID(e *discordgo.Emoji) networkid.EmojiID {
 	if e.ID != "" {
-		return networkid.EmojiID(e.ID)
+		return networkid.EmojiID(e.Name + ":" + e.ID)
 	}
 	return ""
 }

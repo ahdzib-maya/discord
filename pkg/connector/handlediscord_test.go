@@ -98,13 +98,14 @@ func TestConvertMessage_LiveWiringProducesRichContent(t *testing.T) {
 }
 
 // TestDiscordReactionEmojiID_Canonical verifies the canonical EmojiID encoding
-// shared by the live reaction handlers and backfill: custom emoji carry the bare
-// snowflake ID (matching the legacymigrate SQL emoji_id column), Unicode emoji
-// carry an empty EmojiID.
+// shared by the live reaction handlers and backfill: custom emoji carry the
+// "name:id" encoding (matching the legacy bridge, the legacymigrate SQL
+// emoji_id column, and the Discord REST removal API arg); Unicode emoji carry
+// an empty EmojiID.
 func TestDiscordReactionEmojiID_Canonical(t *testing.T) {
 	custom := &discordgo.Emoji{ID: "123456789", Name: "partyparrot"}
-	if got := discordReactionEmojiID(custom); got != networkid.EmojiID("123456789") {
-		t.Errorf("custom emoji ID = %q, want bare snowflake %q", got, "123456789")
+	if got := discordReactionEmojiID(custom); got != networkid.EmojiID("partyparrot:123456789") {
+		t.Errorf("custom emoji ID = %q, want name:id %q", got, "partyparrot:123456789")
 	}
 
 	unicode := &discordgo.Emoji{ID: "", Name: "👍"}

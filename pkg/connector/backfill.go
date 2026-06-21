@@ -331,7 +331,7 @@ func (dc *DiscordClient) backfillIntent(ctx context.Context, senderID string) br
 // sender is unknown.
 //
 // Reaction encoding is canonical with the live path (handleReactionAdd) and the
-// legacymigrate SQL: custom emoji → EmojiID = bare snowflake, Matrix key = the
+// legacymigrate SQL: custom emoji → EmojiID = "name:id", Matrix key = the
 // uploaded mxc:// (with fi.mau.discord.reaction + com.beeper.reaction.shortcode
 // extra content); Unicode emoji → EmojiID = "" (empty), Matrix key =
 // variation-selector-qualified character.

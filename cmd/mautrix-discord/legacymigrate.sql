@@ -257,12 +257,12 @@ SELECT
     m.part_id,                                         -- message_part_id (the message's first part) [M]
     r.dc_sender,                                       -- sender_id
     '',                                                -- sender_mxid [M10]
-    -- emoji_id: bare custom-emoji snowflake; '' for unicode (matches the live
-    -- discordEmojiToNetworkID path, which the reaction PK is keyed on). [C/H]
+    -- emoji_id: full "name:id" for custom emoji (matching the live path and the
+    -- Discord REST removal API arg); '' for unicode. [C/H]
     -- only: postgres
-    CASE WHEN r.dc_emoji_name ~ '^[^:]+:[0-9]+$' THEN split_part(r.dc_emoji_name, ':', 2) ELSE '' END,
+    CASE WHEN r.dc_emoji_name ~ '^[^:]+:[0-9]+$' THEN r.dc_emoji_name ELSE '' END,
     -- only: sqlite (line commented)
---  CASE WHEN instr(r.dc_emoji_name, ':') > 0 AND substr(r.dc_emoji_name, instr(r.dc_emoji_name, ':') + 1) GLOB '[0-9]*' AND substr(r.dc_emoji_name, instr(r.dc_emoji_name, ':') + 1) NOT GLOB '*[^0-9]*' THEN substr(r.dc_emoji_name, instr(r.dc_emoji_name, ':') + 1) ELSE '' END,
+--  CASE WHEN instr(r.dc_emoji_name, ':') > 0 AND substr(r.dc_emoji_name, instr(r.dc_emoji_name, ':') + 1) GLOB '[0-9]*' AND substr(r.dc_emoji_name, instr(r.dc_emoji_name, ':') + 1) NOT GLOB '*[^0-9]*' THEN r.dc_emoji_name ELSE '' END,
     -- emoji: ":name:" for custom (backfill convention), else the unicode char. [M10]
     -- only: postgres
     CASE WHEN r.dc_emoji_name ~ '^[^:]+:[0-9]+$' THEN ':' || split_part(r.dc_emoji_name, ':', 1) || ':' ELSE r.dc_emoji_name END,

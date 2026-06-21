@@ -201,6 +201,19 @@ var (
 	attachmentCacheKeys []attachmentCacheKey // LRU order (front = oldest)
 )
 
+// removeAttachmentKey drops the first occurrence of key from the LRU slice.
+// Caller must hold attachmentCacheMu. Keeping the slice in lock-step with the
+// map prevents tombstones/duplicates from accumulating (which would otherwise
+// inflate len(attachmentCacheKeys) and evict still-valid entries prematurely).
+func removeAttachmentKey(key attachmentCacheKey) {
+	for i, k := range attachmentCacheKeys {
+		if k == key {
+			attachmentCacheKeys = append(attachmentCacheKeys[:i], attachmentCacheKeys[i+1:]...)
+			return
+		}
+	}
+}
+
 func cacheGetAttachment(key attachmentCacheKey) (attachmentCacheValue, bool) {
 	attachmentCacheMu.Lock()
 	defer attachmentCacheMu.Unlock()
@@ -210,6 +223,7 @@ func cacheGetAttachment(key attachmentCacheKey) (attachmentCacheValue, bool) {
 	}
 	if time.Until(val.Expiry) < attachmentCacheBuffer {
 		delete(attachmentCache, key)
+		removeAttachmentKey(key)
 		return attachmentCacheValue{}, false
 	}
 	return val, true
@@ -218,15 +232,16 @@ func cacheGetAttachment(key attachmentCacheKey) (attachmentCacheValue, bool) {
 func cacheSetAttachment(key attachmentCacheKey, val attachmentCacheValue) {
 	attachmentCacheMu.Lock()
 	defer attachmentCacheMu.Unlock()
-	if _, exists := attachmentCache[key]; !exists {
-		// Evict oldest entries if over capacity.
-		for len(attachmentCacheKeys) >= maxAttachmentCacheSize {
-			oldest := attachmentCacheKeys[0]
-			attachmentCacheKeys = attachmentCacheKeys[1:]
-			delete(attachmentCache, oldest)
-		}
-		attachmentCacheKeys = append(attachmentCacheKeys, key)
+	// Drop any prior LRU position for this key so refreshing an existing entry
+	// moves it to the back (most-recent) instead of leaving a stale duplicate.
+	removeAttachmentKey(key)
+	// Evict oldest entries if over capacity.
+	for len(attachmentCacheKeys) >= maxAttachmentCacheSize {
+		oldest := attachmentCacheKeys[0]
+		attachmentCacheKeys = attachmentCacheKeys[1:]
+		delete(attachmentCache, oldest)
 	}
+	attachmentCacheKeys = append(attachmentCacheKeys, key)
 	attachmentCache[key] = val
 }
 
@@ -352,17 +367,6 @@ func parseLegacyMediaID(raw networkid.MediaID) (*parsedLegacyMediaID, error) {
 		return nil, fmt.Errorf("legacy media ID: unknown class %d", out.class)
 	}
 	return out, nil
-}
-
-// --- HTTP proxy client for attachment downloads ---
-
-var proxyClient = &http.Client{
-	Transport: &http.Transport{
-		DialContext:         (&net.Dialer{Timeout: 10 * time.Second}).DialContext,
-		TLSHandshakeTimeout: 10 * time.Second,
-		ForceAttemptHTTP2:   false,
-	},
-	Timeout: 60 * time.Second,
 }
 
 // --- Download (bridgev2.DirectMediableNetwork) ---
@@ -734,31 +738,32 @@ func (dc *DiscordConnector) handleAvatarProxy(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	// The signature proves the URL was minted by this bridge, so it is safe to
-	// fetch the corresponding homeserver media. public_address only ever points
-	// at media on this homeserver, so build the standard download URL.
-	cdnURL := fmt.Sprintf("https://%s/_matrix/media/v3/download/%s/%s",
-		server, url.PathEscape(server), url.PathEscape(mediaID))
-
-	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, cdnURL, nil)
+	// Download via the bridge bot's homeserver client rather than opening a
+	// connection to {server} ourselves. The mxc's Homeserver component comes
+	// from a relayed Matrix user's avatar and is fully attacker-controlled, so
+	// constructing https://{server}/... and fetching it directly is an SSRF
+	// (e.g. mxc://169.254.169.254/x). DownloadMedia routes through our own
+	// configured homeserver, which performs the federated media resolution with
+	// its own SSRF protections — the attacker-supplied server name only ever
+	// becomes a path parameter to the trusted homeserver, never a connect
+	// target. This mirrors the legacy bridge's Bot.Download(mxc) routing.
+	mxc := id.ContentURI{Homeserver: server, FileID: mediaID}
+	data, err := dc.br.Bot.DownloadMedia(r.Context(), mxc.CUString(), nil)
 	if err != nil {
-		http.Error(w, "failed to create proxy request", http.StatusInternalServerError)
-		return
-	}
-	resp, err := proxyClient.Do(req)
-	if err != nil {
+		dc.br.Log.Warn().Err(err).
+			Str("server", server).
+			Str("media_id", mediaID).
+			Msg("Failed to download media for avatar proxy")
 		http.Error(w, "failed to proxy avatar", http.StatusBadGateway)
 		return
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		w.WriteHeader(resp.StatusCode)
-		return
+	if len(data) > maxAvatarProxyBytes {
+		data = data[:maxAvatarProxyBytes]
 	}
-	w.Header()["Content-Type"] = resp.Header["Content-Type"]
+	w.Header().Set("Content-Type", http.DetectContentType(data))
 	w.Header().Set("Cache-Control", "public, max-age=86400")
 	w.WriteHeader(http.StatusOK)
-	_, _ = io.Copy(w, io.LimitReader(resp.Body, maxAvatarProxyBytes))
+	_, _ = w.Write(data)
 }
 
 // --- per-IP rate limiter for the avatar proxy (#34) ---
@@ -786,23 +791,39 @@ func newAvatarRateLimiter(window time.Duration, limit int) *avatarRateLimiter {
 	}
 }
 
+// maxRateLimiterEntries hard-caps the number of per-IP windows the limiter
+// retains, so memory stays bounded regardless of how many distinct source IPs
+// are concurrently active within a single window (where expired-only pruning
+// frees nothing). RemoteAddr is the real TCP peer (X-Forwarded-For is not
+// trusted), so reaching this cap requires that many live connections.
+const maxRateLimiterEntries = 1024
+
 // allow reports whether a request from ip is within the current window's limit,
-// counting this request. It also opportunistically prunes stale windows so the
-// map can't grow without bound.
+// counting this request. On every call it opportunistically sweeps expired
+// windows and, if still over the hard cap, evicts arbitrary entries so the map
+// can't grow without bound even under a flood of distinct, still-active IPs.
 func (l *avatarRateLimiter) allow(ip string) bool {
 	now := time.Now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	w, ok := l.counters[ip]
 	if !ok || now.Sub(w.start) >= l.window {
-		l.counters[ip] = &rateWindow{start: now, count: 1}
-		if len(l.counters) > 1024 {
+		// Inserting (or resetting) a window may grow the map: sweep expired
+		// entries first, then hard-cap by evicting arbitrary remaining entries.
+		if len(l.counters) >= maxRateLimiterEntries {
 			for k, v := range l.counters {
 				if now.Sub(v.start) >= l.window {
 					delete(l.counters, k)
 				}
 			}
+			for k := range l.counters {
+				if len(l.counters) < maxRateLimiterEntries {
+					break
+				}
+				delete(l.counters, k)
+			}
 		}
+		l.counters[ip] = &rateWindow{start: now, count: 1}
 		return true
 	}
 	if w.count >= l.limit {

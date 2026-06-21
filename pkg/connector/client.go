@@ -222,10 +222,9 @@ func (dc *DiscordClient) startupTryConnect(retryCount int) {
 // blocks until Open() returns (success or terminal error). Ported from legacy
 // user.Connect.
 func (dc *DiscordClient) connectInternal() error {
-	dc.sessionLock.Lock()
-	defer dc.sessionLock.Unlock()
-
 	// Clear the in-memory relationship cache; READY repopulates it (FR-12).
+	// reconstructRelationships takes relationshipLock, not sessionLock, so it's
+	// safe to call without holding sessionLock here.
 	dc.reconstructRelationships(nil)
 
 	meta := dc.Meta()
@@ -299,14 +298,21 @@ func (dc *DiscordClient) connectInternal() error {
 		}
 	}
 
+	// Publish the session pointer (and snapshot stopConnect) under sessionLock,
+	// then release it. The lock guards only the dc.Session pointer write/read
+	// shared with session()/Disconnect — it must NOT be held across the blocking
+	// Open() handshake or the 5s ErrImmediateDisconnect backoff below, or every
+	// session() reader (Matrix handlers, commands, backfill, the media-proxy
+	// fetcher) and a concurrent Disconnect would stall for the whole (re)connect.
+	// Open() operates on the local `session`, so readers see the published
+	// pointer immediately and Disconnect can still cancel us via stopConnect.
+	dc.sessionLock.Lock()
 	dc.Session = session
-
-	// We already hold sessionLock, so read stopConnect directly into a local
-	// (calling stopConnectChan would re-acquire the same non-reentrant mutex).
 	stopConnect := dc.stopConnect
+	dc.sessionLock.Unlock()
 
 	for {
-		err = dc.Session.Open()
+		err = session.Open()
 		if errors.Is(err, discordgo.ErrImmediateDisconnect) {
 			dc.logger().Warn().Err(err).Msg("Retrying initial connection in 5 seconds")
 			select {

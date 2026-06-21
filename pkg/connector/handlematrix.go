@@ -224,7 +224,7 @@ func (dc *DiscordClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.
 	}
 
 	return &bridgev2.MatrixMessageResponse{
-		DB: dc.dbMessageFromSent(msg.Portal, sent),
+		DB: dc.dbMessageFromSent(channelID, sent),
 	}, nil
 }
 
@@ -285,11 +285,12 @@ func (dc *DiscordClient) handleRelayWebhookSend(
 	}
 
 	// The SenderID for relay-sent messages is the webhook ID (mirrors legacy
-	// dbMsg.SenderID = portal.RelayWebhookID).
-	channelIDStr := discordid.ParsePortalID(msg.Portal.ID)
+	// dbMsg.SenderID = portal.RelayWebhookID). Use the resolved channelID (the
+	// thread channel ID when sending into a thread) so the stored MessageID
+	// byte-matches the inbound convention (evt.ChannelID in handlediscord.go).
 	return &bridgev2.MatrixMessageResponse{
 		DB: &database.Message{
-			ID:       discordid.MakeMessageID(channelIDStr, sent.ID),
+			ID:       discordid.MakeMessageID(channelID, sent.ID),
 			SenderID: networkid.UserID(webhookID),
 			Metadata: &MessageMeta{DiscordID: sent.ID},
 		},
@@ -302,8 +303,13 @@ func (dc *DiscordClient) handleRelayWebhookSend(
 // network-specific ID / SenderID / Metadata. Single-part messages (text, or a
 // single attachment collapsed into the text part by convertmatrix) use an empty
 // PartID, matching the single-part collapse convention.
-func (dc *DiscordClient) dbMessageFromSent(portal *bridgev2.Portal, sent *discordgo.Message) *database.Message {
-	channelID := discordid.ParsePortalID(portal.ID)
+//
+// channelID must be the channel the message was actually sent to: the thread
+// channel ID for thread messages, or the portal channel ID for non-thread
+// messages. This matches the inbound convention in handlediscord.go
+// (MakeMessageID(evt.ChannelID, evt.ID)), so that a send-then-echo of the same
+// Discord message resolves to one consistent MessageID.
+func (dc *DiscordClient) dbMessageFromSent(channelID string, sent *discordgo.Message) *database.Message {
 	return &database.Message{
 		ID:       discordid.MakeMessageID(channelID, sent.ID),
 		SenderID: dc.GetUserID(),

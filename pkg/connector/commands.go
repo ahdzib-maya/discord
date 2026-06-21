@@ -11,6 +11,7 @@
 package connector
 
 import (
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -106,6 +107,10 @@ func discordClientFromCE(ce *bvcommands.Event) *DiscordClient {
 // getOrSearchCommand looks up name in the per-portal command cache, fetching
 // from Discord if not found.
 func (dc *DiscordClient) getOrSearchCommand(channelID, name string) (*discordgo.ApplicationCommand, error) {
+	sess := dc.session()
+	if sess == nil {
+		return nil, errors.New("not connected to Discord")
+	}
 	dc.commandCacheLock.Lock()
 	defer dc.commandCacheLock.Unlock()
 
@@ -119,7 +124,7 @@ func (dc *DiscordClient) getOrSearchCommand(channelID, name string) (*discordgo.
 		}
 	}
 
-	results, err := dc.Session.ApplicationCommandsSearch(channelID, name)
+	results, err := sess.ApplicationCommandsSearch(channelID, name)
 	if err != nil {
 		return nil, err
 	}
@@ -352,7 +357,12 @@ func fnDiscordCommands(ce *bvcommands.Event) {
 		return
 	}
 	dc := discordClientFromCE(ce)
-	if dc == nil || dc.Session == nil {
+	if dc == nil {
+		ce.Reply("You are not connected to Discord.")
+		return
+	}
+	sess := dc.session()
+	if sess == nil {
 		ce.Reply("You are not connected to Discord.")
 		return
 	}
@@ -360,7 +370,7 @@ func fnDiscordCommands(ce *bvcommands.Event) {
 	subcmd := strings.ToLower(ce.Args[0])
 	switch subcmd {
 	case "search":
-		results, err := dc.Session.ApplicationCommandsSearch(channelID, ce.Args[1])
+		results, err := sess.ApplicationCommandsSearch(channelID, ce.Args[1])
 		if err != nil {
 			ce.Reply("Error searching for commands: %v", err)
 			return
@@ -393,7 +403,12 @@ func fnExec(ce *bvcommands.Event) {
 		return
 	}
 	dc := discordClientFromCE(ce)
-	if dc == nil || dc.Session == nil {
+	if dc == nil {
+		ce.Reply("You are not connected to Discord.")
+		return
+	}
+	sess := dc.session()
+	if sess == nil {
 		ce.Reply("You are not connected to Discord.")
 		return
 	}
@@ -430,7 +445,7 @@ func fnExec(ce *bvcommands.Event) {
 	}
 	dc.pendingInteractionsLock.Unlock()
 
-	err = dc.Session.SendInteractions(guildID, channelID, cmd, options, nonce)
+	err = sess.SendInteractions(guildID, channelID, cmd, options, nonce)
 	if err != nil {
 		ce.Reply("Error sending interaction: %v", err)
 		dc.pendingInteractionsLock.Lock()
@@ -504,11 +519,16 @@ func fnGuilds(ce *bvcommands.Event) {
 
 func fnListGuilds(ce *bvcommands.Event) {
 	dc := discordClientFromCE(ce)
-	if dc == nil || dc.Session == nil {
+	if dc == nil {
 		ce.Reply("You are not connected to Discord.")
 		return
 	}
-	guilds := dc.Session.State.Guilds
+	sess := dc.session()
+	if sess == nil || sess.State == nil {
+		ce.Reply("You are not connected to Discord.")
+		return
+	}
+	guilds := sess.State.Guilds
 	if len(guilds) == 0 {
 		ce.Reply("No guilds found")
 		return

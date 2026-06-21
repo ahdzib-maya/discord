@@ -27,6 +27,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"mime"
 	"net/http"
 	"strconv"
 	"strings"
@@ -494,9 +495,22 @@ func convertMatrixToDiscord(
 		// Relay path: leave RelayEmbed nil here; handlematrix.go (Group 6) fills it.
 	}
 
-	// Sticker fixup (legacy parity: stickers are sent as image MsgType).
+	// Sticker fixup (legacy parity): stickers are sent as image MsgType.
+	// Additionally, derive a proper filename from the mimetype extension and
+	// preserve the sticker's display name as the attachment description, mirroring
+	// the legacy portal.go sticker handling (description = content.Body,
+	// content.Body = "sticker" + mimeData.Extension()).
+	var stickerDescription string
 	if msg.Event.Type == event.EventSticker {
 		content.MsgType = event.MsgImage
+		if content.Info != nil && content.Info.MimeType != "" {
+			// Derive extension from the mimetype so Discord shows a sensible filename.
+			exts, extErr := mime.ExtensionsByType(content.Info.MimeType)
+			if extErr == nil && len(exts) > 0 {
+				stickerDescription = content.Body
+				content.Body = "sticker" + exts[len(exts)-1]
+			}
+		}
 	}
 
 	// Body / MsgType conversion.
@@ -542,6 +556,8 @@ func convertMatrixToDiscord(
 				ID:                  "0",
 				Filename:            filename,
 				OriginalContentType: content.Info.MimeType,
+				// Propagate sticker description (the original body/display name).
+				Description: stickerDescription,
 			}
 			sendReq.Attachments = []*discordgo.MessageAttachment{att}
 
@@ -593,6 +609,37 @@ func convertMatrixToDiscord(
 		} else {
 			// Non-relay user sessions: let Discord decide (legacy parity).
 			sendReq.AllowedMentions = nil
+		}
+	} else if msg.OrigSender != nil &&
+		(strings.Contains(sendReq.Content, "@everyone") || strings.Contains(sendReq.Content, "@here")) {
+		// Relay webhook path: @everyone/@here are allowed only when the
+		// original Matrix sender has power level >= notifications.room_notifications
+		// (mirrors the legacy portal.go permission gate).
+		powerLevels, plErr := br.Matrix.GetPowerLevels(context.Background(), msg.Portal.MXID)
+		if plErr != nil {
+			br.Log.Warn().Err(plErr).
+				Stringer("user_id", msg.OrigSender.UserID).
+				Msg("Failed to get power levels to check if relay sender can use @everyone")
+		} else if powerLevels.GetUserLevel(msg.OrigSender.UserID) >= powerLevels.Notifications.Room() {
+			if sendReq.AllowedMentions == nil {
+				sendReq.AllowedMentions = &discordgo.MessageAllowedMentions{
+					Parse: []discordgo.AllowedMentionType{},
+				}
+			}
+			// Append AllowedMentionTypeEveryone only if not already present.
+			hasEveryone := false
+			for _, t := range sendReq.AllowedMentions.Parse {
+				if t == discordgo.AllowedMentionTypeEveryone {
+					hasEveryone = true
+					break
+				}
+			}
+			if !hasEveryone {
+				sendReq.AllowedMentions.Parse = append(
+					sendReq.AllowedMentions.Parse,
+					discordgo.AllowedMentionTypeEveryone,
+				)
+			}
 		}
 	}
 

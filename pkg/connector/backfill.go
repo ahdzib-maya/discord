@@ -71,9 +71,7 @@ func (dc *DiscordClient) GetBackfillMaxBatchCount(ctx context.Context, portal *b
 func (dc *DiscordClient) FetchMessages(ctx context.Context, params bridgev2.FetchMessagesParams) (*bridgev2.FetchMessagesResponse, error) {
 	log := zerolog.Ctx(ctx)
 
-	dc.sessionLock.Lock()
-	sess := dc.Session
-	dc.sessionLock.Unlock()
+	sess := dc.session()
 	if sess == nil {
 		return nil, fmt.Errorf("not connected")
 	}
@@ -149,7 +147,16 @@ func (dc *DiscordClient) FetchMessages(ctx context.Context, params bridgev2.Fetc
 		return discordid.SnowflakeToTime(rawMsgs[i].ID).Before(discordid.SnowflakeToTime(rawMsgs[j].ID))
 	})
 
-	hasMore := len(rawMsgs) >= count
+	// A single fetch call returns at most one Discord page (messageFetchChunkSize
+	// = 50). HasMore must be judged against the page size actually requested in
+	// that one call, not the (possibly larger) requested Count — otherwise when
+	// Count > 50 a full 50-message page reports HasMore=false and backfill stops
+	// prematurely. A full page means older/newer messages likely still exist.
+	pageSize := count
+	if pageSize > messageFetchChunkSize {
+		pageSize = messageFetchChunkSize
+	}
+	hasMore := len(rawMsgs) >= pageSize
 
 	// Trim to exactly count if we fetched more (shouldn't happen but guard it).
 	if len(rawMsgs) > count {
@@ -158,7 +165,8 @@ func (dc *DiscordClient) FetchMessages(ctx context.Context, params bridgev2.Fetc
 	}
 
 	// Build the next backward-paging cursor: the Discord ID of the oldest
-	// message in this batch (so the next call fetches earlier messages).
+	// message in this batch (so the next call fetches earlier messages). Always
+	// emit a cursor when a full page was returned so the framework can continue.
 	var cursor networkid.PaginationCursor
 	if hasMore && len(rawMsgs) > 0 {
 		cursor = networkid.PaginationCursor(rawMsgs[0].ID)
@@ -242,12 +250,8 @@ func (dc *DiscordClient) refererOptsForChannel(sess *discordgo.Session, portal *
 
 // convertToBackfillMessage converts a raw discordgo.Message into a
 // bridgev2.BackfillMessage. It assigns stable deterministic IDs via the
-// discordid codec (FR-43) and builds BackfillReactions from the message's
-// reaction summary.
-//
-// The actual message content conversion (formatter, embeds, attachments) is
-// deferred to the convertdiscord converter; until that is implemented (Group
-// 4.2), a minimal ConvertedMessage placeholder is produced.
+// discordid codec (FR-43), runs the full convertdiscord pipeline for the
+// content, and builds BackfillReactions from the message's reaction summary.
 func (dc *DiscordClient) convertToBackfillMessage(
 	ctx context.Context,
 	portal *bridgev2.Portal,
@@ -262,13 +266,8 @@ func (dc *DiscordClient) convertToBackfillMessage(
 
 	msgID := discordid.MakeMessageID(targetChannelID, raw.ID)
 
-	// Build ConvertedMessage parts. Full conversion (attachments, embeds,
-	// stickers, formatting) is implemented in Task 4.2 (convertdiscord.go).
-	// At this stage produce a single text part so the framework can store and
-	// index the message while the converter stub is replaced.
-	converted := dc.convertDiscordMessageForBackfill(ctx, portal, raw, targetChannelID)
-
-	// Determine the sender.
+	// Determine the sender first; its ghost intent is used for media re-upload
+	// during conversion.
 	var senderID string
 	if raw.Author != nil {
 		senderID = raw.Author.ID
@@ -283,7 +282,17 @@ func (dc *DiscordClient) convertToBackfillMessage(
 		}
 	}
 
-	reactions := dc.convertBackfillReactions(raw, ts)
+	// Run the full converter (markdown→HTML, mentions, emoji, embeds,
+	// attachments, stickers, system messages, reply/thread linkage). ThreadRoot
+	// and ReplyTo are derived inside ConvertMessage from the thread-channel
+	// mismatch and MessageReference respectively (a reply is NOT a thread root).
+	intent := dc.backfillIntent(ctx, senderID)
+	converted, err := dc.ConvertMessage(ctx, portal, intent, raw)
+	if err != nil {
+		return nil, fmt.Errorf("converting message %s: %w", raw.ID, err)
+	}
+
+	reactions := dc.convertBackfillReactions(ctx, portal, raw, ts)
 
 	bm := &bridgev2.BackfillMessage{
 		ConvertedMessage: converted,
@@ -303,89 +312,16 @@ func (dc *DiscordClient) convertToBackfillMessage(
 	return bm, nil
 }
 
-// convertDiscordMessageForBackfill produces a ConvertedMessage for a backfill
-// batch. Full conversion is implemented in Task 4.2; this function provides the
-// minimal wiring (message ID parts, thread root linkage) so the structure is
-// correct even before convertdiscord.go is filled in.
-func (dc *DiscordClient) convertDiscordMessageForBackfill(
-	ctx context.Context,
-	portal *bridgev2.Portal,
-	raw *discordgo.Message,
-	channelID string,
-) *bridgev2.ConvertedMessage {
-	// Build parts with deterministic PartIDs (FR-43).
-	// Part 0 (text / primary): always empty PartID ("").
-	// Parts 1..N (attachments): "attachment-<index>-<attachmentID>" sorted by
-	// attachment ID ascending, matching the migration SQL window function (C2).
-	parts := dc.buildBackfillParts(raw, channelID)
-
-	converted := &bridgev2.ConvertedMessage{
-		Parts: parts,
-	}
-
-	// Thread root linkage: if this message is inside a thread, set ThreadRoot
-	// to the parent channel's thread-root message ID so the framework places
-	// the event in the correct Matrix thread relation.
-	if raw.MessageReference != nil && raw.MessageReference.ChannelID != "" && raw.MessageReference.MessageID != "" {
-		rootID := discordid.MakeMessageID(raw.MessageReference.ChannelID, raw.MessageReference.MessageID)
-		converted.ThreadRoot = &rootID
-	}
-
-	// Reply linkage.
-	if raw.MessageReference != nil && raw.MessageReference.MessageID != "" && converted.ThreadRoot == nil {
-		replyID := discordid.MakeMessageID(raw.MessageReference.ChannelID, raw.MessageReference.MessageID)
-		converted.ReplyTo = &networkid.MessageOptionalPartID{MessageID: replyID}
-	}
-
-	return converted
-}
-
-// buildBackfillParts constructs ConvertedMessagePart slice with deterministic
-// PartIDs matching the migration SQL convention (FR-43, C2).
-func (dc *DiscordClient) buildBackfillParts(raw *discordgo.Message, channelID string) []*bridgev2.ConvertedMessagePart {
-	// Sort attachments by ID ascending to match the SQL window function order.
-	attachments := make([]*discordgo.MessageAttachment, len(raw.Attachments))
-	copy(attachments, raw.Attachments)
-	sort.Slice(attachments, func(i, j int) bool {
-		return attachments[i].ID < attachments[j].ID
-	})
-
-	// Determine how many parts we need.
-	// Single-part: no attachments OR one attachment with caption that can be
-	// merged → single part with PartID "".
-	// Multi-part: text + each attachment → PartID "" + "attachment-N-id".
-	if len(attachments) == 0 {
-		// Text-only message.
-		meta := &MessageMeta{DiscordID: raw.ID}
-		return []*bridgev2.ConvertedMessagePart{
-			{
-				ID:         "",
-				DBMetadata: meta,
-			},
+// backfillIntent returns the Matrix intent used for media re-upload during
+// backfill conversion: the sender ghost's intent when the author is known, or
+// the bridge bot otherwise (system messages with no author).
+func (dc *DiscordClient) backfillIntent(ctx context.Context, senderID string) bridgev2.MatrixAPI {
+	if senderID != "" {
+		if ghost, err := dc.br.GetGhostByID(ctx, discordid.MakeUserID(senderID)); err == nil && ghost != nil {
+			return ghost.Intent
 		}
 	}
-
-	var parts []*bridgev2.ConvertedMessagePart
-
-	// First part: text content (PartID = "").
-	textMeta := &MessageMeta{DiscordID: raw.ID}
-	textPart := &bridgev2.ConvertedMessagePart{
-		ID:         "",
-		DBMetadata: textMeta,
-	}
-	parts = append(parts, textPart)
-
-	// Attachment parts.
-	for i, att := range attachments {
-		partID := discordid.MakePartID(i, att.ID)
-		meta := &MessageMeta{DiscordID: raw.ID}
-		parts = append(parts, &bridgev2.ConvertedMessagePart{
-			ID:         partID,
-			DBMetadata: meta,
-		})
-	}
-
-	return parts
+	return dc.br.Bot
 }
 
 // convertBackfillReactions converts the reaction summary embedded in a Discord
@@ -393,7 +329,13 @@ func (dc *DiscordClient) buildBackfillParts(raw *discordgo.Message, channelID st
 // includes aggregate reaction counts and emoji but not individual reactor IDs;
 // the framework stores reactions using the bridge bot's identity when the
 // sender is unknown.
-func (dc *DiscordClient) convertBackfillReactions(raw *discordgo.Message, msgTS time.Time) []*bridgev2.BackfillReaction {
+//
+// Reaction encoding is canonical with the live path (handleReactionAdd) and the
+// legacymigrate SQL: custom emoji → EmojiID = bare snowflake, Matrix key = the
+// uploaded mxc:// (with fi.mau.discord.reaction + com.beeper.reaction.shortcode
+// extra content); Unicode emoji → EmojiID = "" (empty), Matrix key =
+// variation-selector-qualified character.
+func (dc *DiscordClient) convertBackfillReactions(ctx context.Context, portal *bridgev2.Portal, raw *discordgo.Message, msgTS time.Time) []*bridgev2.BackfillReaction {
 	if len(raw.Reactions) == 0 {
 		return nil
 	}
@@ -402,18 +344,7 @@ func (dc *DiscordClient) convertBackfillReactions(raw *discordgo.Message, msgTS 
 		if r.Emoji == nil {
 			continue
 		}
-		var emojiID networkid.EmojiID
-		var emojiStr string
-		if r.Emoji.ID != "" {
-			// Custom emoji: encode as "<name>:<id>" matching the reaction
-			// emoji split convention (ar M10).
-			emojiID = networkid.EmojiID(r.Emoji.ID)
-			emojiStr = fmt.Sprintf(":%s:", r.Emoji.Name)
-		} else {
-			// Unicode emoji: both emojiID and emoji are the character.
-			emojiID = networkid.EmojiID(r.Emoji.Name)
-			emojiStr = r.Emoji.Name
-		}
+		emojiID, matrixKey, extraContent := dc.discordReactionEmoji(ctx, portal, r.Emoji)
 
 		// Use a timestamp slightly after the message so reactions sort after
 		// the message itself. The per-reactor timestamp is not available from
@@ -424,8 +355,9 @@ func (dc *DiscordClient) convertBackfillReactions(raw *discordgo.Message, msgTS 
 			Timestamp: reactionTS,
 			// Sender is left as the zero EventSender; the framework will use
 			// the bridge bot identity when SenderLogin and Sender are empty.
-			EmojiID: emojiID,
-			Emoji:   emojiStr,
+			EmojiID:      emojiID,
+			Emoji:        matrixKey,
+			ExtraContent: extraContent,
 		})
 	}
 	return reactions

@@ -23,7 +23,6 @@ import (
 	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/bridgev2/networkid"
 	"maunium.net/go/mautrix/bridgev2/simplevent"
-	"maunium.net/go/mautrix/event"
 
 	"go.mau.fi/mautrix-discord/pkg/connector/discorddb"
 	"go.mau.fi/mautrix-discord/pkg/discordid"
@@ -203,10 +202,11 @@ func shouldCreatePortalForGuild(mode BridgingMode) bool {
 // threadParentID looks up the parent channel ID for a thread channel ID using
 // the gateway session state cache. Returns "" for non-thread channels.
 func (dc *DiscordClient) threadParentID(channelID string) string {
-	if dc.Session == nil || dc.Session.State == nil {
+	sess := dc.session()
+	if sess == nil || sess.State == nil {
 		return ""
 	}
-	ch, err := dc.Session.State.Channel(channelID)
+	ch, err := sess.State.Channel(channelID)
 	if err != nil || ch == nil || !ch.IsThread() {
 		return ""
 	}
@@ -222,15 +222,6 @@ func (dc *DiscordClient) handleMessageCreate(ctx context.Context, evt *discordgo
 	portalKey := dc.portalKeyForMessage(evt.ChannelID, parentID, evt.GuildID)
 	mode := dc.guildBridgingModeForChannel(ctx, evt.GuildID)
 
-	// Build the thread root MessageID only when routing a thread message to the
-	// parent portal. The root is the thread channel's root message, identified
-	// via the referenced message if present.
-	var threadRootID *networkid.MessageID
-	if parentID != "" && evt.ReferencedMessage != nil {
-		rootID := discordid.MakeMessageID(parentID, evt.ReferencedMessage.ID)
-		threadRootID = &rootID
-	}
-
 	msgEvt := &simplevent.Message[*discordgo.MessageCreate]{
 		EventMeta: simplevent.EventMeta{
 			Type: bridgev2.RemoteEventMessage,
@@ -240,27 +231,18 @@ func (dc *DiscordClient) handleMessageCreate(ctx context.Context, evt *discordgo
 					Str("discord_guild_id", evt.GuildID)
 			},
 			PortalKey:    portalKey,
-			Sender:       discordEventSender(evt.Author),
+			Sender:       dc.discordEventSender(evt.Author),
 			CreatePortal: shouldCreatePortalForGuild(mode),
 			Timestamp:    discordid.SnowflakeToTime(evt.ID),
 		},
 		Data: evt,
 		ID:   discordid.MakeMessageID(evt.ChannelID, evt.ID),
 		ConvertMessageFunc: func(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, data *discordgo.MessageCreate) (*bridgev2.ConvertedMessage, error) {
-			// TODO(group4-4.2): replace with convertdiscord.ConvertMessage.
-			return &bridgev2.ConvertedMessage{
-				Parts: []*bridgev2.ConvertedMessagePart{
-					{
-						ID:   "",
-						Type: event.EventMessage,
-						Content: &event.MessageEventContent{
-							MsgType: event.MsgText,
-							Body:    data.Content,
-						},
-					},
-				},
-				ThreadRoot: threadRootID,
-			}, nil
+			// ConvertMessage runs the full convertdiscord pipeline (markdown→HTML,
+			// mentions, emoji, embeds, attachments, stickers, system messages) and
+			// derives ThreadRoot/ReplyTo from the message itself (thread root from
+			// the thread-channel mismatch, reply from MessageReference).
+			return dc.ConvertMessage(ctx, portal, intent, data.Message)
 		},
 	}
 	dc.userLogin.QueueRemoteEvent(msgEvt)
@@ -282,29 +264,16 @@ func (dc *DiscordClient) handleMessageUpdate(ctx context.Context, evt *discordgo
 					Str("discord_message_id", evt.ID)
 			},
 			PortalKey: portalKey,
-			Sender:    discordEventSender(evt.Author),
+			Sender:    dc.discordEventSender(evt.Author),
 			Timestamp: time.Now(),
 		},
 		Data:          evt,
 		ID:            discordid.MakeMessageID(evt.ChannelID, evt.ID),
 		TargetMessage: discordid.MakeMessageID(evt.ChannelID, evt.ID),
 		ConvertEditFunc: func(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, existing []*database.Message, data *discordgo.MessageUpdate) (*bridgev2.ConvertedEdit, error) {
-			// TODO(group4-4.2): replace with convertdiscord.ConvertEdit.
-			if len(existing) == 0 {
-				return &bridgev2.ConvertedEdit{}, nil
-			}
-			return &bridgev2.ConvertedEdit{
-				ModifiedParts: []*bridgev2.ConvertedEditPart{
-					{
-						Part: existing[0],
-						Type: event.EventMessage,
-						Content: &event.MessageEventContent{
-							MsgType: event.MsgText,
-							Body:    data.Content,
-						},
-					},
-				},
-			}, nil
+			// ConvertEdit re-renders the text part (with markdown/mentions/emoji)
+			// and applies it to the existing primary part.
+			return dc.ConvertEdit(ctx, portal, intent, existing, data.Message)
 		},
 	}
 	dc.userLogin.QueueRemoteEvent(msgEvt)
@@ -368,7 +337,11 @@ func (dc *DiscordClient) handleReactionAdd(ctx context.Context, evt *discordgo.M
 		receiver = dc.userLogin.ID
 	}
 	portalKey := discordid.MakePortalKey(evt.ChannelID, receiver, isDM)
-	emojiID, emojiStr := discordEmojiToNetworkID(&evt.Emoji)
+	portal, err := dc.br.GetExistingPortalByKey(ctx, portalKey)
+	if err != nil {
+		dc.logger().Err(err).Str("discord_channel_id", evt.ChannelID).Msg("Failed to get portal for reaction")
+	}
+	emojiID, matrixKey, extraContent := dc.discordReactionEmoji(ctx, portal, &evt.Emoji)
 
 	dc.userLogin.QueueRemoteEvent(&simplevent.Reaction{
 		EventMeta: simplevent.EventMeta{
@@ -379,12 +352,13 @@ func (dc *DiscordClient) handleReactionAdd(ctx context.Context, evt *discordgo.M
 					Str("discord_user_id", evt.UserID)
 			},
 			PortalKey: portalKey,
-			Sender:    bridgev2.EventSender{Sender: discordid.MakeUserID(evt.UserID)},
+			Sender:    dc.discordReactionSender(evt.UserID),
 			Timestamp: time.Now(),
 		},
 		TargetMessage: discordid.MakeMessageID(evt.ChannelID, evt.MessageID),
 		EmojiID:       emojiID,
-		Emoji:         emojiStr,
+		Emoji:         matrixKey,
+		ExtraContent:  extraContent,
 	})
 }
 
@@ -395,7 +369,9 @@ func (dc *DiscordClient) handleReactionRemove(ctx context.Context, evt *discordg
 		receiver = dc.userLogin.ID
 	}
 	portalKey := discordid.MakePortalKey(evt.ChannelID, receiver, isDM)
-	emojiID, _ := discordEmojiToNetworkID(&evt.Emoji)
+	// Removal only needs the EmojiID to locate the existing reaction row; the
+	// Matrix key and extra content are not used by RemoteReactionRemove.
+	emojiID := discordReactionEmojiID(&evt.Emoji)
 
 	dc.userLogin.QueueRemoteEvent(&simplevent.Reaction{
 		EventMeta: simplevent.EventMeta{
@@ -406,7 +382,7 @@ func (dc *DiscordClient) handleReactionRemove(ctx context.Context, evt *discordg
 					Str("discord_user_id", evt.UserID)
 			},
 			PortalKey: portalKey,
-			Sender:    bridgev2.EventSender{Sender: discordid.MakeUserID(evt.UserID)},
+			Sender:    dc.discordReactionSender(evt.UserID),
 			Timestamp: time.Now(),
 		},
 		TargetMessage: discordid.MakeMessageID(evt.ChannelID, evt.MessageID),
@@ -414,14 +390,39 @@ func (dc *DiscordClient) handleReactionRemove(ctx context.Context, evt *discordg
 	})
 }
 
-// discordEmojiToNetworkID converts a discordgo.Emoji to the (EmojiID, display
-// string) pair expected by simplevent.Reaction. Custom emojis carry a snowflake
-// EmojiID; standard Unicode emoji return an empty EmojiID.
-func discordEmojiToNetworkID(e *discordgo.Emoji) (networkid.EmojiID, string) {
+// discordReactionEmojiID returns the canonical networkid.EmojiID for a Discord
+// reaction emoji. Custom emojis carry the bare snowflake ID (matching the
+// legacymigrate SQL emoji_id column and the backfill reaction encoding);
+// standard Unicode emoji return an empty EmojiID.
+func discordReactionEmojiID(e *discordgo.Emoji) networkid.EmojiID {
 	if e.ID != "" {
-		return networkid.EmojiID(e.ID), e.MessageFormat()
+		return networkid.EmojiID(e.ID)
 	}
-	return "", e.Name
+	return ""
+}
+
+// discordReactionEmoji builds the (EmojiID, Matrix reaction key, extra content)
+// triple for a Discord reaction. Custom emoji are uploaded to an mxc:// via
+// ConvertReactionEmoji and carry fi.mau.discord.reaction +
+// com.beeper.reaction.shortcode extra content (FR-71); Unicode emoji are
+// variation-selector qualified and carry no extra content.
+func (dc *DiscordClient) discordReactionEmoji(ctx context.Context, portal *bridgev2.Portal, e *discordgo.Emoji) (networkid.EmojiID, string, map[string]any) {
+	emojiID := discordReactionEmojiID(e)
+	matrixKey, shortcode := dc.ConvertReactionEmoji(ctx, portal, e)
+	if e.ID == "" {
+		return emojiID, matrixKey, nil
+	}
+	extraContent := map[string]any{
+		"fi.mau.discord.reaction": map[string]any{
+			"id":   e.ID,
+			"name": e.Name,
+			"mxc":  matrixKey,
+		},
+	}
+	if shortcode != "" {
+		extraContent["com.beeper.reaction.shortcode"] = shortcode
+	}
+	return emojiID, matrixKey, extraContent
 }
 
 // ---------------------------------------------------------------------------
@@ -449,7 +450,7 @@ func (dc *DiscordClient) handleTypingStart(ctx context.Context, evt *discordgo.T
 					Str("discord_user_id", evt.UserID)
 			},
 			PortalKey: portalKey,
-			Sender:    bridgev2.EventSender{Sender: discordid.MakeUserID(evt.UserID)},
+			Sender:    dc.discordReactionSender(evt.UserID),
 			Timestamp: time.Unix(int64(evt.Timestamp), 0),
 		},
 		Timeout: 10 * time.Second,
@@ -475,8 +476,8 @@ func (dc *DiscordClient) queueReadReceipt(ctx context.Context, channelID, messag
 
 	// Determine isDM from the session state cache; fall back to false.
 	isDM := false
-	if dc.Session != nil && dc.Session.State != nil {
-		if ch, err := dc.Session.State.Channel(channelID); err == nil && ch != nil {
+	if sess := dc.session(); sess != nil && sess.State != nil {
+		if ch, err := sess.State.Channel(channelID); err == nil && ch != nil {
 			isDM = ch.GuildID == ""
 		}
 	}
@@ -538,18 +539,19 @@ func (dc *DiscordClient) handleChannelUpdate(ctx context.Context, evt *discordgo
 	}
 	portalKey := discordid.MakePortalKey(evt.ID, receiver, isDM)
 
-	dc.userLogin.QueueRemoteEvent(&simplevent.ChatInfoChange{
+	// Emit a ChatResync with GetChatInfoFunc so the framework re-fetches the
+	// channel's name/topic/avatar via GetChatInfo. An empty ChatInfoChange would
+	// be a no-op (the framework applies only the fields present in the struct).
+	dc.userLogin.QueueRemoteEvent(&simplevent.ChatResync{
 		EventMeta: simplevent.EventMeta{
-			Type: bridgev2.RemoteEventChatInfoChange,
+			Type: bridgev2.RemoteEventChatResync,
 			LogContext: func(c zerolog.Context) zerolog.Context {
 				return c.Str("discord_channel_id", evt.ID)
 			},
 			PortalKey: portalKey,
 			Timestamp: time.Now(),
 		},
-		// ChatInfo nil signals "re-fetch from Discord REST" in the full
-		// chatinfo.go implementation (TODO group4-4.3).
-		ChatInfoChange: &bridgev2.ChatInfoChange{},
+		GetChatInfoFunc: dc.GetChatInfo,
 	})
 }
 
@@ -579,6 +581,9 @@ func (dc *DiscordClient) handleChannelDelete(ctx context.Context, evt *discordgo
 // handleChannelRecipientAdd emits a ChatInfoChange adding the new recipient to
 // the group DM's member list.
 func (dc *DiscordClient) handleChannelRecipientAdd(ctx context.Context, evt *discordgo.ChannelRecipientAdd) {
+	if evt.User == nil {
+		return
+	}
 	portalKey := discordid.MakePortalKey(evt.ChannelID, dc.userLogin.ID, true)
 	dc.userLogin.QueueRemoteEvent(&simplevent.ChatInfoChange{
 		EventMeta: simplevent.EventMeta{
@@ -608,6 +613,9 @@ func (dc *DiscordClient) handleChannelRecipientAdd(ctx context.Context, evt *dis
 // handleChannelRecipientRemove emits a ChatInfoChange marking the removed user
 // as having left the group DM.
 func (dc *DiscordClient) handleChannelRecipientRemove(ctx context.Context, evt *discordgo.ChannelRecipientRemove) {
+	if evt.User == nil {
+		return
+	}
 	portalKey := discordid.MakePortalKey(evt.ChannelID, dc.userLogin.ID, true)
 	dc.userLogin.QueueRemoteEvent(&simplevent.ChatInfoChange{
 		EventMeta: simplevent.EventMeta{
@@ -665,17 +673,18 @@ func (dc *DiscordClient) handleGuildUpdate(ctx context.Context, evt *discordgo.G
 	dc.logger().Debug().Str("guild_id", evt.ID).Msg("Got guild update event")
 
 	guildPortalKey := networkid.PortalKey{ID: discordid.MakeGuildPortalID(evt.ID)}
-	dc.userLogin.QueueRemoteEvent(&simplevent.ChatInfoChange{
+	// Re-fetch the guild-space portal info via GetChatInfo (name/avatar/topic).
+	// An empty ChatInfoChange would not update anything.
+	dc.userLogin.QueueRemoteEvent(&simplevent.ChatResync{
 		EventMeta: simplevent.EventMeta{
-			Type: bridgev2.RemoteEventChatInfoChange,
+			Type: bridgev2.RemoteEventChatResync,
 			LogContext: func(c zerolog.Context) zerolog.Context {
 				return c.Str("discord_guild_id", evt.ID)
 			},
 			PortalKey: guildPortalKey,
 			Timestamp: time.Now(),
 		},
-		// TODO(group4-4.3): build ChatInfo directly from evt.Guild.
-		ChatInfoChange: &bridgev2.ChatInfoChange{},
+		GetChatInfoFunc: dc.GetChatInfo,
 	})
 }
 
@@ -925,12 +934,34 @@ func (dc *DiscordClient) syncGuildEmojis(ctx context.Context, guildID string, em
 
 // discordEventSender returns an EventSender for the given Discord user. Nil
 // user (system messages) returns an empty sender so the framework selects the
-// bot intent.
-func discordEventSender(user *discordgo.User) bridgev2.EventSender {
+// bot intent. When the user is the logged-in account, IsFromMe and SenderLogin
+// are set so the framework routes the event through double puppeting (mirrors
+// backfill.go's convertToBackfillMessage sender logic and the framework's
+// EventSender contract).
+func (dc *DiscordClient) discordEventSender(user *discordgo.User) bridgev2.EventSender {
 	if user == nil {
 		return bridgev2.EventSender{}
 	}
-	return bridgev2.EventSender{
+	sender := bridgev2.EventSender{
 		Sender: discordid.MakeUserID(user.ID),
 	}
+	if dc.userLogin != nil && string(dc.userLogin.ID) == user.ID {
+		sender.IsFromMe = true
+		sender.SenderLogin = dc.userLogin.ID
+	}
+	return sender
+}
+
+// discordReactionSender returns an EventSender for a reaction/typing actor
+// identified by raw Discord user ID, applying the same IsFromMe/SenderLogin
+// logic as discordEventSender for the logged-in account.
+func (dc *DiscordClient) discordReactionSender(userID string) bridgev2.EventSender {
+	sender := bridgev2.EventSender{
+		Sender: discordid.MakeUserID(userID),
+	}
+	if dc.userLogin != nil && string(dc.userLogin.ID) == userID {
+		sender.IsFromMe = true
+		sender.SenderLogin = dc.userLogin.ID
+	}
+	return sender
 }

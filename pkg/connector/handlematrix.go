@@ -23,9 +23,13 @@
 package connector
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
+	"strconv"
 	"strings"
 
 	"github.com/bwmarrin/discordgo"
@@ -34,6 +38,7 @@ import (
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/bridgev2/networkid"
+	"maunium.net/go/mautrix/id"
 
 	"go.mau.fi/mautrix-discord/pkg/discordid"
 )
@@ -116,7 +121,7 @@ func messageThread(msg *database.Message) string {
 // send it) plus the request context. Mirrors the legacy Portal.RefererOptIfUser.
 func (dc *DiscordClient) requestOpts(ctx context.Context, info portalChannelInfo, threadID string) []discordgo.RequestOption {
 	opts := []discordgo.RequestOption{discordgo.WithContext(ctx)}
-	sess := dc.Session
+	sess := dc.session()
 	if sess == nil || !sess.IsUser {
 		return opts
 	}
@@ -179,7 +184,7 @@ func (dc *DiscordClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.
 	}
 
 	// --- Normal user/bot session path ---
-	sess := dc.Session
+	sess := dc.session()
 	if sess == nil {
 		return nil, bridgev2.ErrNotLoggedIn
 	}
@@ -375,7 +380,7 @@ func (dc *DiscordClient) HandleMatrixEdit(ctx context.Context, msg *bridgev2.Mat
 	}
 
 	// --- Normal user/bot session path ---
-	sess := dc.Session
+	sess := dc.session()
 	if sess == nil {
 		return bridgev2.ErrNotLoggedIn
 	}
@@ -452,7 +457,7 @@ func (dc *DiscordClient) HandleMatrixMessageRemove(ctx context.Context, msg *bri
 	}
 
 	// --- Normal user/bot session path ---
-	sess := dc.Session
+	sess := dc.session()
 	if sess == nil {
 		return bridgev2.ErrNotLoggedIn
 	}
@@ -516,10 +521,51 @@ func (dc *DiscordClient) PreHandleMatrixReaction(ctx context.Context, msg *bridg
 }
 
 // resolveCustomReactionEmoji maps a custom-emoji mxc:// reaction key back to the
-// Discord "<name>:<id>" form. It consults the dc_file cache (which records the
-// emoji snowflake and name for previously bridged custom emoji), mirroring the
-// legacy DB.File.GetEmojiByMXC path. Returns ("", false) if the mxc is unknown.
+// Discord "<name>:<id>" form. It first tries to decode the mxc as a
+// direct-media-access (DMA) emoji URI (which carries the emoji ID and name
+// directly in the encoded MediaID and requires no DB row), then falls back to
+// the dc_file cache (DB.File.GetByMXC), mirroring the legacy DMA.GetEmojiInfo
+// → DB.File.GetEmojiByMXC precedence.
+//
+// Returns ("", false) if the mxc is unknown via either path.
 func (dc *DiscordClient) resolveCustomReactionEmoji(ctx context.Context, mxc string) (emojiID networkid.EmojiID, ok bool) {
+	// --- DMA path: decode the mxc URI back to a networkid.MediaID and extract
+	// the emoji name + snowflake ID directly. ---
+	if mediaID, err := dc.br.Matrix.ParseContentURI(ctx, id.ContentURIString(mxc)); err == nil && len(mediaID) > 0 {
+		// New-format DMA MediaID: first byte is the class tag.
+		if mediaIDClass(mediaID[0]) == mediaIDClassEmoji {
+			payload := []byte(mediaID[1:])
+			r := bytes.NewReader(payload)
+			var inner emojiMediaDataInner
+			if err2 := binary.Read(r, binary.BigEndian, &inner); err2 == nil {
+				name, _ := io.ReadAll(r)
+				if inner.EmojiID != 0 {
+					emojiIDStr := strconv.FormatUint(inner.EmojiID, 10)
+					emojiName := string(name)
+					if emojiName == "" {
+						emojiName = "emoji"
+					}
+					return networkid.EmojiID(fmt.Sprintf("%s:%s", emojiName, emojiIDStr)), true
+				}
+			}
+		}
+		// Legacy-format DMA MediaID: starts with "DISCORD".
+		if bytes.HasPrefix([]byte(mediaID), []byte(legacyMediaIDPrefix)) {
+			if parsed, err2 := parseLegacyMediaID(mediaID); err2 == nil && parsed.class == legacyClassEmoji {
+				e := parsed.emoji
+				if e.EmojiID != 0 {
+					emojiIDStr := strconv.FormatUint(e.EmojiID, 10)
+					emojiName := e.Name
+					if emojiName == "" {
+						emojiName = "emoji"
+					}
+					return networkid.EmojiID(fmt.Sprintf("%s:%s", emojiName, emojiIDStr)), true
+				}
+			}
+		}
+	}
+
+	// --- DB fallback: dc_file row written when the emoji was first bridged. ---
 	file, err := dc.connector.DB.File.GetByMXC(ctx, mxc)
 	if err != nil {
 		dc.logger().Warn().Err(err).Str("mxc", mxc).Msg("Failed to look up emoji by mxc for reaction")
@@ -542,7 +588,7 @@ func (dc *DiscordClient) HandleMatrixReaction(ctx context.Context, msg *bridgev2
 	if msg.TargetMessage == nil {
 		return nil, errTargetNotFound
 	}
-	sess := dc.Session
+	sess := dc.session()
 	if sess == nil {
 		return nil, bridgev2.ErrNotLoggedIn
 	}
@@ -601,7 +647,7 @@ func (dc *DiscordClient) HandleMatrixReactionRemove(ctx context.Context, msg *br
 	if msg.TargetReaction == nil {
 		return errTargetNotFound
 	}
-	sess := dc.Session
+	sess := dc.session()
 	if sess == nil {
 		return bridgev2.ErrNotLoggedIn
 	}
@@ -644,7 +690,7 @@ func (dc *DiscordClient) HandleMatrixReadReceipt(ctx context.Context, msg *bridg
 	if !dc.IsLoggedIn() {
 		return nil
 	}
-	sess := dc.Session
+	sess := dc.session()
 	if sess == nil {
 		return nil
 	}
@@ -653,20 +699,42 @@ func (dc *DiscordClient) HandleMatrixReadReceipt(ctx context.Context, msg *bridg
 		return nil
 	}
 	// ExactMessage may be nil (the read-up-to event isn't a bridged message).
-	// Without a concrete Discord message there is nothing to ack.
-	if msg.ExactMessage == nil {
+	// Fall back to the closest bridged message at or before ReadUpTo, mirroring
+	// the legacy DB.Message.GetClosestBefore behaviour. Drop only if no message
+	// can be found at all.
+	ackMsg := msg.ExactMessage
+	if ackMsg == nil {
+		if !msg.ReadUpTo.IsZero() {
+			var lookupErr error
+			ackMsg, lookupErr = dc.br.DB.Message.GetLastNonFakePartAtOrBeforeTime(
+				ctx,
+				msg.Portal.PortalKey,
+				msg.ReadUpTo,
+			)
+			if lookupErr != nil {
+				dc.logger().Warn().Err(lookupErr).
+					Stringer("event_id", msg.EventID).
+					Msg("Failed to look up closest bridged message for read receipt fallback")
+			}
+		}
+		if ackMsg == nil {
+			dc.logger().Debug().
+				Stringer("event_id", msg.EventID).
+				Msg("Dropping read receipt: no bridged message found at or before ReadUpTo")
+			return nil
+		}
 		dc.logger().Debug().
 			Stringer("event_id", msg.EventID).
-			Msg("Dropping read receipt: no exact message")
-		return nil
+			Stringer("closest_mxid", ackMsg.MXID).
+			Msg("Read receipt target not a bridged message; using closest prior message")
 	}
 
-	ackChannelID, ackMsgID, ok := discordIDsForMessage(msg.ExactMessage)
+	ackChannelID, ackMsgID, ok := discordIDsForMessage(ackMsg)
 	if !ok || ackMsgID == "" {
 		return nil
 	}
 	// Thread-scoped: ack inside the thread channel when the message lives in one.
-	if tid := messageThread(msg.ExactMessage); tid != "" {
+	if tid := messageThread(ackMsg); tid != "" {
 		ackChannelID = tid
 	}
 
@@ -698,7 +766,7 @@ func (dc *DiscordClient) HandleMatrixTyping(ctx context.Context, msg *bridgev2.M
 	if !dc.IsLoggedIn() {
 		return nil
 	}
-	sess := dc.Session
+	sess := dc.session()
 	if sess == nil {
 		return nil
 	}
@@ -727,7 +795,7 @@ func (dc *DiscordClient) HandleMatrixRoomName(ctx context.Context, msg *bridgev2
 	if info.isDM {
 		return false, nil
 	}
-	sess := dc.Session
+	sess := dc.session()
 	if sess == nil || !dc.IsLoggedIn() {
 		return false, nil
 	}
@@ -756,7 +824,7 @@ func (dc *DiscordClient) HandleMatrixRoomTopic(ctx context.Context, msg *bridgev
 	if info.isDM {
 		return false, nil
 	}
-	sess := dc.Session
+	sess := dc.session()
 	if sess == nil || !dc.IsLoggedIn() {
 		return false, nil
 	}

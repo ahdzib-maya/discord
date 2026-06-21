@@ -28,7 +28,7 @@ import (
 
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
-	"maunium.net/go/mautrix/id"
+	"maunium.net/go/mautrix/event"
 )
 
 // relayClient is a minimal discordgo Session with no auth token, used
@@ -85,25 +85,45 @@ func (dc *DiscordClient) getRelayUserMeta(
 		username = string(origSender.UserID)
 	}
 
-	// Build a proxied avatar URL only when we have both a matrix AvatarURL and
-	// a public address to proxy through.
+	// Build an HMAC-signed proxied avatar URL so Discord can fetch the Matrix
+	// user's avatar anonymously through the connector's avatar-proxy endpoint.
+	// Requires both a non-empty AvatarURL and public_address to be set.
 	mxc := origSender.AvatarURL.ParseOrIgnore()
-	if !mxc.IsEmpty() && dc.connector.Config.PublicAddress != "" {
-		avatarURL = makeAvatarProxyURL(dc.connector.Config.PublicAddress, mxc)
+	if !mxc.IsEmpty() {
+		avatarURL = dc.connector.SignedAvatarURL(dc.connector.Config.PublicAddress, mxc)
 	}
 	return
 }
 
-// makeAvatarProxyURL constructs the avatar proxy URL that Discord will fetch to
-// display the Matrix user's avatar in a webhook message.
-// Format mirrors the legacy portal.makeMediaProxyURL pattern.
-func makeAvatarProxyURL(publicAddress string, mxc id.ContentURI) string {
-	if mxc.IsEmpty() {
-		return ""
+// replyEmbedMaxLines is the maximum number of lines to include from the quoted
+// message body in the relay reply embed. Matches the legacy value.
+const replyEmbedMaxLines = 1
+
+// replyEmbedMaxChars is the maximum number of characters to include from the
+// quoted message body. Matches the legacy value.
+const replyEmbedMaxChars = 72
+
+// cutBody trims a message body to at most replyEmbedMaxLines lines and
+// replyEmbedMaxChars characters for use in a relay reply embed. Mirrors the
+// legacy portal.go cutBody helper.
+func cutBody(body string) string {
+	lines := strings.Split(strings.TrimSpace(body), "\n")
+	var output string
+	for i, line := range lines {
+		if i >= replyEmbedMaxLines {
+			output += " […]"
+			break
+		}
+		if i > 0 {
+			output += "\n"
+		}
+		output += line
+		if len(output) > replyEmbedMaxChars {
+			output = output[:replyEmbedMaxChars] + "…"
+			break
+		}
 	}
-	// Strip trailing slash from the base so we don't double up.
-	base := strings.TrimRight(publicAddress, "/")
-	return fmt.Sprintf("%s/_matrix/media/v3/download/%s/%s", base, mxc.Homeserver, mxc.FileID)
+	return output
 }
 
 // makeRelayReplyEmbed builds the Discord embed that a webhook send uses to
@@ -134,23 +154,56 @@ func (dc *DiscordClient) makeRelayReplyEmbed(
 
 	messageURL := fmt.Sprintf("https://discord.com/channels/%s/%s/%s", guildID, channelID, discordMsgID)
 
-	// Sender attribution: prefer the Matrix ghost displayname, fall back to
-	// the sender MXID.
+	// Sender attribution: prefer a Discord mention for puppets/logged-in users
+	// (mirrors legacy: puppet → <@discordID>, real user with DiscordID →
+	// <@discordID>, displayname fallback, MXID last resort).
 	var targetUser string
 	if replyTo.SenderMXID != "" {
-		memberInfo, err := portal.Bridge.Matrix.GetMemberInfo(ctx, portal.MXID, replyTo.SenderMXID)
-		if err == nil && memberInfo != nil && memberInfo.Displayname != "" {
-			targetUser = memberInfo.Displayname
+		// Ghost puppet MXID → Discord user ID.
+		if ghostID, isGhost := portal.Bridge.Matrix.ParseGhostMXID(replyTo.SenderMXID); isGhost {
+			targetUser = fmt.Sprintf("<@%s>", ghostID)
+		} else {
+			// Real Matrix user → check for a Discord login.
+			if user, err := portal.Bridge.GetUserByMXID(ctx, replyTo.SenderMXID); err == nil && user != nil {
+				for _, login := range user.GetUserLogins() {
+					if lid := string(login.ID); lid != "" {
+						targetUser = fmt.Sprintf("<@%s>", lid)
+						break
+					}
+				}
+			}
+			// Displayname fallback.
+			if targetUser == "" {
+				if memberInfo, err := portal.Bridge.Matrix.GetMemberInfo(ctx, portal.MXID, replyTo.SenderMXID); err == nil && memberInfo != nil && memberInfo.Displayname != "" {
+					targetUser = memberInfo.Displayname
+				} else {
+					targetUser = string(replyTo.SenderMXID)
+				}
+			}
 		}
-	}
-	if targetUser == "" && replyTo.SenderMXID != "" {
-		targetUser = string(replyTo.SenderMXID)
 	}
 	if targetUser == "" {
 		targetUser = string(replyTo.SenderID)
 	}
 
+	// Fetch the reply target event to extract the quoted body. A failure here
+	// is non-fatal — we still send the embed header without a quote.
+	var quotedBody string
+	if replyTo.MXID != "" {
+		if evt, err := portal.Bridge.Bot.GetEvent(ctx, portal.MXID, replyTo.MXID); err == nil && evt != nil {
+			if err2 := evt.Content.ParseRaw(event.EventMessage); err2 == nil {
+				if content, ok2 := evt.Content.Parsed.(*event.MessageEventContent); ok2 {
+					content.RemoveReplyFallback()
+					quotedBody = escapeDiscordMarkdown(cutBody(content.Body))
+				}
+			}
+		}
+	}
+
 	body := fmt.Sprintf("**[Replying to](%s) %s**", messageURL, targetUser)
+	if quotedBody != "" {
+		body += "\n" + quotedBody
+	}
 	return &discordgo.MessageEmbed{Description: body}
 }
 

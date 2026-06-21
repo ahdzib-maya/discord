@@ -33,6 +33,9 @@ package connector
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
@@ -50,6 +53,7 @@ import (
 	"github.com/rs/zerolog"
 
 	"maunium.net/go/mautrix/bridgev2/networkid"
+	"maunium.net/go/mautrix/id"
 	"maunium.net/go/mautrix/mediaproxy"
 )
 
@@ -565,23 +569,30 @@ func (dc *DiscordConnector) fetchAttachmentURL(
 	messageIDStr := strconv.FormatUint(messageID, 10)
 	attachmentIDStr := strconv.FormatUint(attachmentID, 10)
 
-	// Find the first available session with channel access.
+	// Find the first available session with channel access. Snapshot each
+	// login's session under its sessionLock (via session()) and operate only on
+	// the captured local — these logins' Connect/Disconnect run on other
+	// goroutines and would otherwise race / nil-deref this HTTP handler.
 	var session *discordgo.Session
 	for _, ul := range dc.br.GetAllCachedUserLogins() {
 		client, ok := ul.Client.(*DiscordClient)
-		if !ok || client.Session == nil {
+		if !ok {
+			continue
+		}
+		sess := client.session()
+		if sess == nil || sess.State == nil {
 			continue
 		}
 		// Prefer a session that can confirm view-channel permission; fall back
 		// to the first available session if permission check fails.
-		perms, err := client.Session.State.UserChannelPermissions(string(ul.ID), channelIDStr)
+		perms, err := sess.State.UserChannelPermissions(string(ul.ID), channelIDStr)
 		if err == nil && perms&discordgo.PermissionViewChannel == 0 {
 			// Confirmed no access — skip.
 			continue
 		}
-		if session == nil || !client.Session.IsUser {
-			session = client.Session
-			if !client.Session.IsUser {
+		if session == nil || !sess.IsUser {
+			session = sess
+			if !sess.IsUser {
 				// Bot tokens can directly fetch the message; prefer over user.
 				break
 			}
@@ -621,7 +632,29 @@ func (dc *DiscordConnector) fetchAttachmentURL(
 	return "", time.Time{}, errAttachmentMissing
 }
 
-// --- Avatar-proxy helper (FR-60) ---
+// --- Avatar-proxy helper (FR-60, #33/#34) ---
+//
+// The relay path (relay.go) impersonates a Matrix user in a Discord webhook
+// send and needs a publicly fetchable avatar URL that Discord's CDN-fetcher can
+// reach. We don't want to hand Discord a raw, unauthenticated homeserver media
+// URL (and we don't want our own proxy to be an open relay), so we publish a
+// bridge-served URL of the documented form
+//
+//	{public_address}/mautrix-discord/avatar/{server}/{mediaID}/{hash}
+//
+// where hash = hex(HMAC-SHA256(avatar_proxy_key, "{server}/{mediaID}")). The
+// handler recomputes and constant-time-compares the HMAC before fetching, so
+// the configured avatar_proxy_key actually gates which media the bridge will
+// proxy (closing #33's dead-key gap and #34's open-proxy gap). A small per-IP
+// rate limiter and a response size cap bound abuse.
+
+// avatarProxyURLPrefix is the path prefix for avatar-proxy requests. Must match
+// the path documented for public_address in example-config.yaml.
+const avatarProxyURLPrefix = "/mautrix-discord/avatar"
+
+// maxAvatarProxyBytes caps how many bytes the proxy will stream from the
+// homeserver to Discord per request (avatars are small; this bounds abuse).
+const maxAvatarProxyBytes = 8 * 1024 * 1024
 
 // AvatarProxyKey returns the HMAC signing key used for avatar-proxy URLs.
 // The key is derived from dc.Config.AvatarProxyKey (preserved by H6 migration).
@@ -629,38 +662,88 @@ func (dc *DiscordConnector) AvatarProxyKey() string {
 	return dc.Config.AvatarProxyKey
 }
 
-// avatarProxyURLPrefix is the path prefix for avatar-proxy requests.
-const avatarProxyURLPrefix = "/discord/avatar"
-
-// registerAvatarProxyRoute registers the /discord/avatar/{...} HTTP handler on
-// the router returned by the Matrix connector when public_address is set.
-// Called from Start if the router is available.
-func (dc *DiscordConnector) registerAvatarProxyRoute(router *http.ServeMux) {
-	router.HandleFunc("GET "+avatarProxyURLPrefix+"/{userID}/{avatarID}", dc.handleAvatarProxy)
+// avatarProxyHMAC computes the lowercase-hex HMAC-SHA256 of "{server}/{mediaID}"
+// under the configured avatar_proxy_key. Returns "" if no key is configured
+// (in which case avatar proxying is effectively disabled).
+func (dc *DiscordConnector) avatarProxyHMAC(server, mediaID string) string {
+	key := dc.AvatarProxyKey()
+	if key == "" {
+		return ""
+	}
+	mac := hmac.New(sha256.New, []byte(key))
+	mac.Write([]byte(server))
+	mac.Write([]byte("/"))
+	mac.Write([]byte(mediaID))
+	return hex.EncodeToString(mac.Sum(nil))
 }
 
-// handleAvatarProxy proxies a request for a Discord user avatar to the CDN.
-// The URL format is /discord/avatar/{userID}/{avatarID} where avatarID may be
-// prefixed with "a_" for animated avatars.
-func (dc *DiscordConnector) handleAvatarProxy(w http.ResponseWriter, r *http.Request) {
-	userID := r.PathValue("userID")
-	avatarID := r.PathValue("avatarID")
-	animated := strings.HasPrefix(avatarID, "a_")
-
-	var cdnURL string
-	if animated {
-		cdnURL = discordgo.EndpointUserAvatarAnimated(userID, avatarID)
-	} else {
-		cdnURL = discordgo.EndpointUserAvatar(userID, avatarID)
+// SignedAvatarURL builds the HMAC-signed bridge avatar-proxy URL that Discord
+// will fetch to display a relayed Matrix user's avatar (called from relay.go's
+// getRelayUserMeta). Returns "" when the mxc is empty, public_address is unset,
+// or no avatar_proxy_key is configured — i.e. when the proxy cannot be served.
+//
+// Signature (relied on by relay.go):
+//
+//	func (dc *DiscordConnector) SignedAvatarURL(publicAddress string, mxc id.ContentURI) string
+func (dc *DiscordConnector) SignedAvatarURL(publicAddress string, mxc id.ContentURI) string {
+	if mxc.IsEmpty() || publicAddress == "" {
+		return ""
 	}
+	server := mxc.Homeserver
+	mediaID := mxc.FileID
+	sig := dc.avatarProxyHMAC(server, mediaID)
+	if sig == "" {
+		return ""
+	}
+	base := strings.TrimRight(publicAddress, "/")
+	return fmt.Sprintf("%s%s/%s/%s/%s",
+		base, avatarProxyURLPrefix,
+		url.PathEscape(server), url.PathEscape(mediaID), sig)
+}
+
+// registerAvatarProxyRoute registers the signed avatar-proxy handler on the
+// router returned by the Matrix connector. Called from Start if the router is
+// available. The route only does useful work once public_address and
+// avatar_proxy_key are set (SignedAvatarURL gates URL emission accordingly).
+func (dc *DiscordConnector) registerAvatarProxyRoute(router *http.ServeMux) {
+	router.HandleFunc("GET "+avatarProxyURLPrefix+"/{server}/{mediaID}/{hash}", dc.handleAvatarProxy)
+}
+
+// handleAvatarProxy verifies the HMAC signature on an avatar-proxy URL and, if
+// valid, streams the corresponding homeserver media to the caller (Discord's
+// CDN-fetcher). Requests with a missing/invalid signature, or beyond the per-IP
+// rate limit, are rejected before any upstream fetch.
+func (dc *DiscordConnector) handleAvatarProxy(w http.ResponseWriter, r *http.Request) {
+	server := r.PathValue("server")
+	mediaID := r.PathValue("mediaID")
+	gotHash := r.PathValue("hash")
+
+	wantHash := dc.avatarProxyHMAC(server, mediaID)
+	if wantHash == "" {
+		// No key configured — proxying is disabled.
+		http.Error(w, "avatar proxy not configured", http.StatusNotFound)
+		return
+	}
+	if subtle.ConstantTimeCompare([]byte(gotHash), []byte(wantHash)) != 1 {
+		http.Error(w, "invalid signature", http.StatusForbidden)
+		return
+	}
+
+	if !avatarProxyLimiter.allow(clientIP(r)) {
+		http.Error(w, "rate limited", http.StatusTooManyRequests)
+		return
+	}
+
+	// The signature proves the URL was minted by this bridge, so it is safe to
+	// fetch the corresponding homeserver media. public_address only ever points
+	// at media on this homeserver, so build the standard download URL.
+	cdnURL := fmt.Sprintf("https://%s/_matrix/media/v3/download/%s/%s",
+		server, url.PathEscape(server), url.PathEscape(mediaID))
 
 	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, cdnURL, nil)
 	if err != nil {
 		http.Error(w, "failed to create proxy request", http.StatusInternalServerError)
 		return
-	}
-	for k, v := range discordgo.DroidDownloadHeaders {
-		req.Header.Set(k, v)
 	}
 	resp, err := proxyClient.Do(req)
 	if err != nil {
@@ -673,8 +756,74 @@ func (dc *DiscordConnector) handleAvatarProxy(w http.ResponseWriter, r *http.Req
 		return
 	}
 	w.Header()["Content-Type"] = resp.Header["Content-Type"]
-	w.Header()["Content-Length"] = resp.Header["Content-Length"]
 	w.Header().Set("Cache-Control", "public, max-age=86400")
 	w.WriteHeader(http.StatusOK)
-	_, _ = io.Copy(w, resp.Body)
+	_, _ = io.Copy(w, io.LimitReader(resp.Body, maxAvatarProxyBytes))
+}
+
+// --- per-IP rate limiter for the avatar proxy (#34) ---
+
+// avatarRateLimiter is a minimal fixed-window per-IP limiter. It is cheap
+// (one mutex, a map keyed by client IP) and bounds the open-proxy amplification
+// risk without pulling in a dependency.
+type avatarRateLimiter struct {
+	mu       sync.Mutex
+	window   time.Duration
+	limit    int
+	counters map[string]*rateWindow
+}
+
+type rateWindow struct {
+	start time.Time
+	count int
+}
+
+func newAvatarRateLimiter(window time.Duration, limit int) *avatarRateLimiter {
+	return &avatarRateLimiter{
+		window:   window,
+		limit:    limit,
+		counters: make(map[string]*rateWindow),
+	}
+}
+
+// allow reports whether a request from ip is within the current window's limit,
+// counting this request. It also opportunistically prunes stale windows so the
+// map can't grow without bound.
+func (l *avatarRateLimiter) allow(ip string) bool {
+	now := time.Now()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	w, ok := l.counters[ip]
+	if !ok || now.Sub(w.start) >= l.window {
+		l.counters[ip] = &rateWindow{start: now, count: 1}
+		if len(l.counters) > 1024 {
+			for k, v := range l.counters {
+				if now.Sub(v.start) >= l.window {
+					delete(l.counters, k)
+				}
+			}
+		}
+		return true
+	}
+	if w.count >= l.limit {
+		return false
+	}
+	w.count++
+	return true
+}
+
+// avatarProxyLimiter caps avatar-proxy requests at 60 per IP per minute. Avatars
+// are cached client-side (Cache-Control above) and re-fetched rarely, so this is
+// generous for legitimate use while bounding abuse.
+var avatarProxyLimiter = newAvatarRateLimiter(time.Minute, 60)
+
+// clientIP extracts the request's source IP for rate limiting, preferring the
+// connection's remote address. (We deliberately do NOT trust X-Forwarded-For
+// here — a spoofable header would let a single attacker evade the limiter.)
+func clientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
 }

@@ -65,7 +65,10 @@ type DiscordClient struct {
 	meta *UserLoginMeta
 
 	// Session is the active discordgo gateway session, nil when disconnected.
-	// Guarded by sessionLock.
+	// Guarded by sessionLock. Read it via session() (which takes the lock)
+	// rather than touching the field directly from other goroutines — gateway
+	// events, Matrix outbound handlers, command handlers and the media-proxy
+	// HTTP handlers all run on goroutines distinct from Connect/Disconnect.
 	Session     *discordgo.Session
 	sessionLock sync.Mutex
 
@@ -120,6 +123,26 @@ func (dc *DiscordClient) logger() *zerolog.Logger {
 	return &dc.userLogin.Log
 }
 
+// session returns the active gateway session under sessionLock (nil when
+// disconnected). Callers MUST capture the returned value into a local and
+// nil-check that local; never re-read dc.Session afterwards, or Disconnect
+// nilling the field concurrently reintroduces the race and TOCTOU nil-deref.
+func (dc *DiscordClient) session() *discordgo.Session {
+	dc.sessionLock.Lock()
+	defer dc.sessionLock.Unlock()
+	return dc.Session
+}
+
+// stopConnectChan snapshots the current stop-connect channel under sessionLock
+// so the startup backoff goroutine selects on a stable local instead of racing
+// Disconnect (which closes + nils the field) and a subsequent Connect (which
+// mints a new one). Returns nil when no connect is in flight.
+func (dc *DiscordClient) stopConnectChan() chan struct{} {
+	dc.sessionLock.Lock()
+	defer dc.sessionLock.Unlock()
+	return dc.stopConnect
+}
+
 // --- NetworkAPI (required) ---
 
 // Connect opens the Discord gateway. It returns promptly; the actual
@@ -165,8 +188,9 @@ func (dc *DiscordClient) startupTryConnect(retryCount int) {
 		dc.onInvalidAuth()
 		return
 	}
+	stopConnect := dc.stopConnectChan()
 	select {
-	case <-dc.stopConnect:
+	case <-stopConnect:
 		dc.logger().Debug().Msg("Connect cancelled, not retrying")
 		return
 	default:
@@ -182,7 +206,7 @@ func (dc *DiscordClient) startupTryConnect(retryCount int) {
 		select {
 		case <-time.After(time.Duration(retryInSeconds) * time.Second):
 			dc.startupTryConnect(retryCount + 1)
-		case <-dc.stopConnect:
+		case <-stopConnect:
 			dc.logger().Debug().Msg("Connect cancelled during backoff")
 		}
 	} else {
@@ -277,6 +301,10 @@ func (dc *DiscordClient) connectInternal() error {
 
 	dc.Session = session
 
+	// We already hold sessionLock, so read stopConnect directly into a local
+	// (calling stopConnectChan would re-acquire the same non-reentrant mutex).
+	stopConnect := dc.stopConnect
+
 	for {
 		err = dc.Session.Open()
 		if errors.Is(err, discordgo.ErrImmediateDisconnect) {
@@ -284,7 +312,7 @@ func (dc *DiscordClient) connectInternal() error {
 			select {
 			case <-time.After(5 * time.Second):
 				continue
-			case <-dc.stopConnect:
+			case <-stopConnect:
 				return errors.New("connect cancelled")
 			}
 		}

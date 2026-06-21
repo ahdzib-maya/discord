@@ -100,9 +100,7 @@ func (dc *DiscordClient) GetChatInfo(ctx context.Context, portal *bridgev2.Porta
 // fetchChannel retrieves a channel from the gateway state cache first, then
 // falls back to a REST call when the state cache is empty.
 func (dc *DiscordClient) fetchChannel(ctx context.Context, channelID string) (*discordgo.Channel, error) {
-	dc.sessionLock.Lock()
-	sess := dc.Session
-	dc.sessionLock.Unlock()
+	sess := dc.session()
 	if sess == nil {
 		return nil, errors.New("not connected to Discord")
 	}
@@ -121,9 +119,7 @@ func (dc *DiscordClient) fetchChannel(ctx context.Context, channelID string) (*d
 // fetchGuild retrieves a guild from the gateway state cache, then falls back
 // to a REST call.
 func (dc *DiscordClient) fetchGuild(ctx context.Context, guildID string) (*discordgo.Guild, error) {
-	dc.sessionLock.Lock()
-	sess := dc.Session
-	dc.sessionLock.Unlock()
+	sess := dc.session()
 	if sess == nil {
 		return nil, errors.New("not connected to Discord")
 	}
@@ -177,8 +173,24 @@ func (dc *DiscordClient) getDMChatInfo(ctx context.Context, channel *discordgo.C
 		}
 	}
 
-	// Find the other user in the DM.
+	// Find the other user in the DM. When the Recipients slice is absent (can
+	// happen on gateway state cache entries returned from some REST paths), do a
+	// fresh REST fetch of the channel to populate them, mirroring the legacy
+	// portal.go fallback (portal.go ~2541-2551).
 	otherUserID := dc.findDMRecipient(channel)
+	if otherUserID == "" && len(channel.Recipients) == 0 {
+		sess := dc.session()
+		if sess != nil {
+			fetched, fetchErr := sess.Channel(channel.ID)
+			if fetchErr == nil && fetched != nil {
+				channel = fetched
+				otherUserID = dc.findDMRecipient(channel)
+			}
+		}
+	}
+	if otherUserID == "" {
+		return nil, fmt.Errorf("could not determine other user for DM channel %s", channel.ID)
+	}
 
 	// Fetch recipient's profile to use as the room name/avatar.
 	var name string
@@ -375,9 +387,7 @@ func (dc *DiscordClient) findDMRecipient(channel *discordgo.Channel) string {
 
 // fetchUser fetches a Discord user from the gateway state cache or via REST.
 func (dc *DiscordClient) fetchUser(ctx context.Context, userID string) (*discordgo.User, error) {
-	dc.sessionLock.Lock()
-	sess := dc.Session
-	dc.sessionLock.Unlock()
+	sess := dc.session()
 	if sess == nil {
 		return nil, errors.New("not connected to Discord")
 	}
@@ -594,9 +604,7 @@ func downloadMedia(ctx context.Context, url string) ([]byte, error) {
 func (dc *DiscordClient) GetUserInfo(ctx context.Context, ghost *bridgev2.Ghost) (*bridgev2.UserInfo, error) {
 	userID := string(ghost.ID)
 
-	dc.sessionLock.Lock()
-	sess := dc.Session
-	dc.sessionLock.Unlock()
+	sess := dc.session()
 	if sess == nil {
 		return nil, errors.New("not connected to Discord")
 	}

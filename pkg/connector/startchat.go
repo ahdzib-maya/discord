@@ -27,9 +27,7 @@ import (
 //
 // The function requires an active gateway session.
 func (dc *DiscordClient) resolveDiscordUser(ctx context.Context, identifier string) (*discordgo.User, error) {
-	dc.sessionLock.Lock()
-	sess := dc.Session
-	dc.sessionLock.Unlock()
+	sess := dc.session()
 	if sess == nil {
 		return nil, errors.New("not connected to Discord")
 	}
@@ -73,9 +71,7 @@ func isSnowflake(s string) bool {
 // the existing channel if one already exists. Ported from legacy
 // user.handlePrivateChannel / portal.CreateMatrixRoom flow.
 func (dc *DiscordClient) openDMChannel(ctx context.Context, userID string) (*discordgo.Channel, error) {
-	dc.sessionLock.Lock()
-	sess := dc.Session
-	dc.sessionLock.Unlock()
+	sess := dc.session()
 	if sess == nil {
 		return nil, errors.New("not connected to Discord")
 	}

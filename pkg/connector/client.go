@@ -327,22 +327,34 @@ func (dc *DiscordClient) connectInternal() error {
 }
 
 // Disconnect closes the Discord gateway.
+//
+// Snapshot the session pointer under sessionLock and null dc.Session there, then
+// release the lock before the blocking work: discordgo's Session.Close does an
+// unconditional 1s sleep, and reconstructRelationships(nil) does a DB write
+// (userLogin.Save). Holding sessionLock across either would stall every
+// session() reader (Matrix handlers, commands, backfill, the media-proxy
+// fetcher) for >=1s per disconnect — the same anti-pattern connectInternal
+// avoids when publishing the session pointer (see ~line 301).
 func (dc *DiscordClient) Disconnect() {
 	dc.sessionLock.Lock()
-	defer dc.sessionLock.Unlock()
 	if dc.stopConnect != nil {
 		close(dc.stopConnect)
 		dc.stopConnect = nil
 	}
-	if dc.Session == nil {
+	session := dc.Session
+	dc.Session = nil
+	dc.sessionLock.Unlock()
+
+	if session == nil {
 		return
 	}
 	dc.logger().Info().Msg("Disconnecting session")
+	// reconstructRelationships takes relationshipLock, not sessionLock, so it's
+	// safe to call here without holding sessionLock.
 	dc.reconstructRelationships(nil)
-	if err := dc.Session.Close(); err != nil {
+	if err := session.Close(); err != nil {
 		dc.logger().Warn().Err(err).Msg("Error closing session")
 	}
-	dc.Session = nil
 }
 
 // IsLoggedIn returns whether the cached token is non-empty (no I/O).
@@ -378,8 +390,7 @@ func (dc *DiscordClient) IsThisUser(ctx context.Context, userID networkid.UserID
 
 // GetCapabilities returns the room features for a portal (per channel type).
 func (dc *DiscordClient) GetCapabilities(ctx context.Context, portal *bridgev2.Portal) *event.RoomFeatures {
-	// TODO(group2)
-	return &event.RoomFeatures{}
+	return clientCaps(ctx, portal)
 }
 
 // HandleMatrixMessage is implemented in handlematrix.go (Task 5.2).

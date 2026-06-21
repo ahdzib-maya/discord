@@ -8,8 +8,6 @@
 //	connector.go: GetCapabilities()     → connectorGeneralCaps
 //	connector.go: GetBridgeInfoVersion() → bridgeInfoVersion / bridgeCapabilitiesVersion
 //	client.go:    GetCapabilities()     → clientCaps(portal)
-//
-// Group 1 stubs must be updated to delegate here (see note at bottom of file).
 package connector
 
 import (
@@ -27,8 +25,14 @@ const bridgeInfoVersion = 1
 
 // bridgeCapabilitiesVersion is bumped when room features change (e.g. a new
 // capability is advertised or withdrawn) so the framework re-sends capability
-// state events to all rooms.
-const bridgeCapabilitiesVersion = 1
+// state events to all rooms. Bumped to 2 now that the File map, MaxTextLength
+// and captions are advertised (previously the stub advertised an empty set).
+const bridgeCapabilitiesVersion = 2
+
+// discordMaxMessageLength is Discord's per-message text limit for non-Nitro
+// accounts (characters). Used as MaxTextLength so the framework can warn before
+// sends that would be rejected with BASE_TYPE_MAX_LENGTH.
+const discordMaxMessageLength = 2000
 
 // connectorGeneralCaps is the singleton returned by DiscordConnector.GetCapabilities.
 // Discord uses explicit per-channel ACKs (FR-37), so ImplicitReadReceipts is false.
@@ -53,8 +57,37 @@ var dmCaps *event.RoomFeatures
 // (FR-75 — HandleMatrixMessage must reject sends to voice channels).
 var voiceCaps *event.RoomFeatures
 
+// discordFileCaps returns the media-send capability map matching what the
+// legacy bridge accepted Matrix→Discord (FR: image/audio/video/file/sticker).
+// Discord imposes no mime-type restrictions and enforces its own size limit at
+// upload time, so we advertise all mime types ("*/*") with MaxSize unset and
+// let Discord reject oversized uploads (legacy parity — it did not pre-check).
+// Captions are supported: a media message with a distinct filename + body is
+// sent as an attachment plus text content (convertmatrix.go).
+func discordFileCaps() event.FileFeatureMap {
+	feat := &event.FileFeatures{
+		MimeTypes: map[string]event.CapabilitySupportLevel{
+			"*/*": event.CapLevelFullySupported,
+		},
+		Caption:          event.CapLevelFullySupported,
+		MaxCaptionLength: discordMaxMessageLength,
+	}
+	return event.FileFeatureMap{
+		event.MsgImage:      feat,
+		event.MsgAudio:      feat,
+		event.CapMsgVoice:   feat,
+		event.MsgVideo:      feat,
+		event.CapMsgGIF:     feat,
+		event.MsgFile:       feat,
+		event.CapMsgSticker: feat,
+	}
+}
+
 func init() {
 	roomCaps = &event.RoomFeatures{
+		MaxTextLength: discordMaxMessageLength,
+		// Media: image/audio/video/file/sticker, all mime types (legacy parity).
+		File: discordFileCaps(),
 		// Discord text messages support send, edit own, delete own.
 		Edit:   event.CapLevelFullySupported,
 		Delete: event.CapLevelFullySupported,
@@ -73,6 +106,8 @@ func init() {
 	}
 
 	dmCaps = &event.RoomFeatures{
+		MaxTextLength:        discordMaxMessageLength,
+		File:                 discordFileCaps(),
 		Edit:                 event.CapLevelFullySupported,
 		Delete:               event.CapLevelFullySupported,
 		Reaction:             event.CapLevelFullySupported,
@@ -86,8 +121,8 @@ func init() {
 	}
 
 	voiceCaps = &event.RoomFeatures{
-		// Voice/stage channels do not accept text messages (FR-75).
-		// Edit and delete are also not meaningful without send.
+		// Voice/stage channels do not accept text messages (FR-75), so no
+		// MaxTextLength and no File map (media sends are rejected too).
 		Edit:   event.CapLevelUnsupported,
 		Delete: event.CapLevelUnsupported,
 		Reply:  event.CapLevelUnsupported,
@@ -119,24 +154,3 @@ func clientCaps(_ context.Context, portal *bridgev2.Portal) *event.RoomFeatures 
 		return roomCaps
 	}
 }
-
-// NOTE — duplicate-stub resolution required (Group 2, Task 2.4):
-//
-// The following two method bodies exist as Group 1 stubs in other files and
-// must be updated to delegate to this package's helpers. Until that edit is
-// made, the stubs return zero values instead of the real capabilities:
-//
-//   connector.go  DiscordConnector.GetCapabilities()
-//     current:  return &bridgev2.NetworkGeneralCapabilities{}
-//     replace:  return connectorGeneralCaps
-//
-//   connector.go  DiscordConnector.GetBridgeInfoVersion()
-//     current:  return 1, 1
-//     replace:  return bridgeInfoVersion, bridgeCapabilitiesVersion
-//
-//   client.go  DiscordClient.GetCapabilities(ctx, portal)
-//     current:  return &event.RoomFeatures{}
-//     replace:  return clientCaps(ctx, portal)
-//
-// Go does not allow defining the same method twice; the real implementations
-// cannot be declared in this file while the stubs remain in the other files.

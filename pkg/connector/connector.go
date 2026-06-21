@@ -59,6 +59,11 @@ func (dc *DiscordConnector) Init(br *bridgev2.Bridge) {
 // Start performs non-user-specific startup: upgrades the connector DB tables
 // and registers media routes.
 func (dc *DiscordConnector) Start(ctx context.Context) error {
+	// Compile the name templates so FormatDisplayname/ChannelName/GuildName work
+	// (parseTemplates was otherwise never invoked).
+	if err := dc.Config.parseTemplates(); err != nil {
+		return fmt.Errorf("parse name templates: %w", err)
+	}
 	if err := dc.DB.Upgrade(ctx); err != nil {
 		return fmt.Errorf("discorddb upgrade: %w", err)
 	}
@@ -94,8 +99,7 @@ func (dc *DiscordConnector) GetName() bridgev2.BridgeName {
 
 // GetCapabilities returns the general (non-room-scoped) capabilities.
 func (dc *DiscordConnector) GetCapabilities() *bridgev2.NetworkGeneralCapabilities {
-	// TODO(group2)
-	return &bridgev2.NetworkGeneralCapabilities{}
+	return connectorGeneralCaps
 }
 
 // LoadUserLogin builds a *DiscordClient for a loaded UserLogin.
@@ -155,8 +159,7 @@ func (dc *DiscordConnector) CreateLogin(ctx context.Context, user *bridgev2.User
 
 // GetBridgeInfoVersion returns the bridge-info and capabilities version numbers.
 func (dc *DiscordConnector) GetBridgeInfoVersion() (info, capabilities int) {
-	// TODO(group2)
-	return 1, 1
+	return bridgeInfoVersion, bridgeCapabilitiesVersion
 }
 
 // --- IdentifierValidatingNetwork ---
@@ -168,10 +171,11 @@ func (dc *DiscordConnector) ValidateUserID(id networkid.UserID) bool {
 
 // --- ConfigValidatingNetwork ---
 
-// ValidateConfig validates token format and template syntax.
+// ValidateConfig validates the name-template syntax (and compiles the templates
+// as a side effect; Start also compiles them so they are ready before any
+// FormatDisplayname/ChannelName/GuildName call).
 func (dc *DiscordConnector) ValidateConfig() error {
-	// TODO(group2)
-	return nil
+	return dc.Config.parseTemplates()
 }
 
 // --- MaxFileSizeingNetwork ---

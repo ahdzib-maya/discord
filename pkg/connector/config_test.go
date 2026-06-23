@@ -258,7 +258,12 @@ network:
 	}
 
 	helper := up.NewHelper(&baseNode, &cfgNode)
-	networkUpgrader.DoUpgrade(helper)
+	// Mirror the real wiring: the framework wraps the network upgrader in a
+	// ProxyUpgrader{Prefix: ["network"]} (see mxmain.getConfigUpgrader), so
+	// doUpgradeNetwork's relative paths resolve under network.*. Calling
+	// DoUpgrade directly would skip the prefix and break the contract.
+	proxied := &up.ProxyUpgrader{Target: networkUpgrader, Prefix: []string{"network"}}
+	proxied.DoUpgrade(helper)
 
 	got := helper.GetBase("network", "direct_media", "server_key")
 	if got == "" || got == "generate" {
@@ -335,7 +340,12 @@ network:
 	}
 
 	helper := up.NewHelper(&baseNode, &cfgNode)
-	networkUpgrader.DoUpgrade(helper)
+	// Mirror the real wiring: the framework wraps the network upgrader in a
+	// ProxyUpgrader{Prefix: ["network"]} (see mxmain.getConfigUpgrader), so
+	// doUpgradeNetwork's relative paths resolve under network.*. Calling
+	// DoUpgrade directly would skip the prefix and break the contract.
+	proxied := &up.ProxyUpgrader{Target: networkUpgrader, Prefix: []string{"network"}}
+	proxied.DoUpgrade(helper)
 
 	got := helper.GetBase("network", "avatar_proxy_key")
 	if got == "" || got == "generate" {
@@ -343,6 +353,57 @@ network:
 	}
 	if got != legacyAvatarKey {
 		t.Errorf("doUpgradeNetwork: network.avatar_proxy_key = %q, want %q", got, legacyAvatarKey)
+	}
+}
+
+// TestDoUpgradeNetwork_GeneratesSecretsWhenSentinel is the regression guard for
+// the runtime crash the live test surfaced: on a FRESH config (as written by
+// `mautrix-discord -e`), avatar_proxy_key and direct_media.server_key both hold
+// the sentinel "generate". `mautrix-discord -g` then runs this upgrader, which
+// must REPLACE both sentinels with real generated secrets.
+//
+// The original bug prefixed every path with "network" on top of the framework's
+// ProxyUpgrader{Prefix: ["network"]}, yielding network.network.* — so Get missed
+// the sentinel and the follow-up Set nil-panicked on the absent node. This test
+// drives the real proxied wiring against a base+cfg that mirror the example, so a
+// reintroduction of the double-prefix (or any path drift) panics here.
+func TestDoUpgradeNetwork_GeneratesSecretsWhenSentinel(t *testing.T) {
+	// Both base and cfg are the embedded example indented under network:, so the
+	// secret keys carry the "generate" sentinel exactly as a fresh `-e` config does.
+	exampleUnderNetwork := func() string {
+		var sb strings.Builder
+		sb.WriteString("network:\n")
+		for _, line := range strings.Split(ExampleConfig, "\n") {
+			sb.WriteString("    ")
+			sb.WriteString(line)
+			sb.WriteByte('\n')
+		}
+		return sb.String()
+	}()
+
+	var baseNode, cfgNode yaml.Node
+	if err := yaml.Unmarshal([]byte(exampleUnderNetwork), &baseNode); err != nil {
+		t.Fatalf("unmarshal base: %v", err)
+	}
+	if err := yaml.Unmarshal([]byte(exampleUnderNetwork), &cfgNode); err != nil {
+		t.Fatalf("unmarshal cfg: %v", err)
+	}
+
+	helper := up.NewHelper(&baseNode, &cfgNode)
+	proxied := &up.ProxyUpgrader{Target: networkUpgrader, Prefix: []string{"network"}}
+	proxied.DoUpgrade(helper)
+
+	avatar := helper.GetBase("network", "avatar_proxy_key")
+	if avatar == "" || avatar == "generate" {
+		t.Errorf("avatar_proxy_key not generated: got %q", avatar)
+	}
+	if len(avatar) != 64 {
+		t.Errorf("avatar_proxy_key should be a 64-char random string, got %d chars", len(avatar))
+	}
+
+	serverKey := helper.GetBase("network", "direct_media", "server_key")
+	if serverKey == "" || serverKey == "generate" {
+		t.Errorf("direct_media.server_key not generated: got %q", serverKey)
 	}
 }
 

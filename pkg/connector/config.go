@@ -142,58 +142,64 @@ func execTemplate(tpl *template.Template, data any) (string, error) {
 
 // doUpgradeNetwork copies all network-section keys. Called by the upgrader
 // returned from GetConfig.
+//
+// IMPORTANT: paths here are RELATIVE to the network: section root. The framework
+// wraps this upgrader in a configupgrade.ProxyUpgrader{Prefix: []string{"network"}}
+// (see mxmain.getConfigUpgrader), so it prepends "network" to every path. Adding
+// our own "network" prefix would produce network.network.* — every Copy would
+// silently no-op and every Set would nil-panic on the missing node.
 func doUpgradeNetwork(helper up.Helper) {
-	helper.Copy(up.Str, "network", "username_template")
-	helper.Copy(up.Str, "network", "displayname_template")
-	helper.Copy(up.Str, "network", "channel_name_template")
-	helper.Copy(up.Str, "network", "guild_name_template")
+	helper.Copy(up.Str, "username_template")
+	helper.Copy(up.Str, "displayname_template")
+	helper.Copy(up.Str, "channel_name_template")
+	helper.Copy(up.Str, "guild_name_template")
 
-	helper.Copy(up.Bool, "network", "restricted_rooms")
-	helper.Copy(up.Bool, "network", "custom_emoji_reactions")
-	helper.Copy(up.Bool, "network", "enable_webhook_avatars")
-	helper.Copy(up.Bool, "network", "forbid_dming_strangers")
-	helper.Copy(up.Bool, "network", "delete_portal_on_channel_delete")
-	helper.Copy(up.Bool, "network", "delete_guild_on_leave")
-	helper.Copy(up.Str, "network", "cache_media")
-	helper.Copy(up.Bool, "network", "embed_fields_as_tables")
-	helper.Copy(up.Bool, "network", "mute_channels_on_create")
-	helper.Copy(up.Bool, "network", "autojoin_thread_on_open")
-	helper.Copy(up.Int, "network", "startup_private_channel_create_limit")
-	helper.Copy(up.Int, "network", "portal_message_buffer")
-	helper.Copy(up.Bool, "network", "use_discord_cdn_upload")
-	helper.Copy(up.Bool, "network", "prefix_webhook_messages")
-	helper.Copy(up.Str|up.Null, "network", "proxy")
-	helper.Copy(up.Str|up.Null, "network", "public_address")
+	helper.Copy(up.Bool, "restricted_rooms")
+	helper.Copy(up.Bool, "custom_emoji_reactions")
+	helper.Copy(up.Bool, "enable_webhook_avatars")
+	helper.Copy(up.Bool, "forbid_dming_strangers")
+	helper.Copy(up.Bool, "delete_portal_on_channel_delete")
+	helper.Copy(up.Bool, "delete_guild_on_leave")
+	helper.Copy(up.Str, "cache_media")
+	helper.Copy(up.Bool, "embed_fields_as_tables")
+	helper.Copy(up.Bool, "mute_channels_on_create")
+	helper.Copy(up.Bool, "autojoin_thread_on_open")
+	helper.Copy(up.Int, "startup_private_channel_create_limit")
+	helper.Copy(up.Int, "portal_message_buffer")
+	helper.Copy(up.Bool, "use_discord_cdn_upload")
+	helper.Copy(up.Bool, "prefix_webhook_messages")
+	helper.Copy(up.Str|up.Null, "proxy")
+	helper.Copy(up.Str|up.Null, "public_address")
 
 	// avatar_proxy_key: generate a random key on first run, preserve thereafter.
-	if key, ok := helper.Get(up.Str, "network", "avatar_proxy_key"); !ok || key == "generate" {
-		helper.Set(up.Str, random.String(64), "network", "avatar_proxy_key")
+	if key, ok := helper.Get(up.Str, "avatar_proxy_key"); !ok || key == "generate" {
+		helper.Set(up.Str, random.String(64), "avatar_proxy_key")
 	} else {
-		helper.Copy(up.Str, "network", "avatar_proxy_key")
+		helper.Copy(up.Str, "avatar_proxy_key")
 	}
 
-	helper.Copy(up.Int, "network", "backfill", "initial", "dm")
-	helper.Copy(up.Int, "network", "backfill", "initial", "channel")
-	helper.Copy(up.Int, "network", "backfill", "initial", "thread")
-	helper.Copy(up.Int, "network", "backfill", "missed", "dm")
-	helper.Copy(up.Int, "network", "backfill", "missed", "channel")
-	helper.Copy(up.Int, "network", "backfill", "missed", "thread")
-	helper.Copy(up.Int, "network", "backfill", "max_guild_members")
+	helper.Copy(up.Int, "backfill", "initial", "dm")
+	helper.Copy(up.Int, "backfill", "initial", "channel")
+	helper.Copy(up.Int, "backfill", "initial", "thread")
+	helper.Copy(up.Int, "backfill", "missed", "dm")
+	helper.Copy(up.Int, "backfill", "missed", "channel")
+	helper.Copy(up.Int, "backfill", "missed", "thread")
+	helper.Copy(up.Int, "backfill", "max_guild_members")
 
-	helper.Copy(up.Str, "network", "animated_sticker", "target")
-	helper.Copy(up.Int, "network", "animated_sticker", "args", "width")
-	helper.Copy(up.Int, "network", "animated_sticker", "args", "height")
-	helper.Copy(up.Int, "network", "animated_sticker", "args", "fps")
+	helper.Copy(up.Str, "animated_sticker", "target")
+	helper.Copy(up.Int, "animated_sticker", "args", "width")
+	helper.Copy(up.Int, "animated_sticker", "args", "height")
+	helper.Copy(up.Int, "animated_sticker", "args", "fps")
 
-	helper.Copy(up.Bool, "network", "direct_media", "enabled")
-	helper.Copy(up.Str, "network", "direct_media", "server_name")
-	helper.Copy(up.Str|up.Null, "network", "direct_media", "well_known_response")
-	helper.Copy(up.Bool, "network", "direct_media", "allow_proxy")
+	helper.Copy(up.Bool, "direct_media", "enabled")
+	helper.Copy(up.Str, "direct_media", "server_name")
+	helper.Copy(up.Str|up.Null, "direct_media", "well_known_response")
+	helper.Copy(up.Bool, "direct_media", "allow_proxy")
 	// server_key: generate a signing key on first run, preserve thereafter.
-	if key, ok := helper.Get(up.Str, "network", "direct_media", "server_key"); !ok || key == "generate" {
-		helper.Set(up.Str, federation.GenerateSigningKey().SynapseString(), "network", "direct_media", "server_key")
+	if key, ok := helper.Get(up.Str, "direct_media", "server_key"); !ok || key == "generate" {
+		helper.Set(up.Str, federation.GenerateSigningKey().SynapseString(), "direct_media", "server_key")
 	} else {
-		helper.Copy(up.Str, "network", "direct_media", "server_key")
+		helper.Copy(up.Str, "direct_media", "server_key")
 	}
 }
 
@@ -307,13 +313,18 @@ func MigrateLegacyNetworkConfig(helper up.Helper) {
 
 // networkUpgrader is the configupgrade.Upgrader for the network: section only.
 // Returned by GetConfig and wraps doUpgradeNetwork.
+//
+// Blocks are RELATIVE to the network: root for the same reason as the paths in
+// doUpgradeNetwork: the framework's ProxyUpgrader prepends "network". A {"network"}
+// block here would become {"network","network"}, and AddSpaceBeforeComment panics
+// on the missing node. The blank line before network: itself is added by the
+// framework's own bridgeconfig.Upgrader, not here.
 var networkUpgrader up.SpacedUpgrader = &up.StructUpgrader{
 	SimpleUpgrader: up.SimpleUpgrader(doUpgradeNetwork),
 	Blocks: [][]string{
-		{"network"},
-		{"network", "backfill"},
-		{"network", "animated_sticker"},
-		{"network", "direct_media"},
+		{"backfill"},
+		{"animated_sticker"},
+		{"direct_media"},
 	},
 }
 
